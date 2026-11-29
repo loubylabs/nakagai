@@ -276,4 +276,5 @@ def validate_bars(df: pd.DataFrame) -> pd.DataFrame:
     out = df[BAR_COLUMNS].astype("float64").sort_index()
     out = out[~out.index.duplicated(keep="last")]
     out.index.name = "ts"
+    out.attrs = dict(df.attrs)
     return out

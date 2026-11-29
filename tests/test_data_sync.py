@@ -114,6 +114,7 @@ class SplittingProvider(DataProvider):
         return AlpacaBarBatchResult(
             tuple(symbols),
             tuple(AlpacaBarMember(s, True, _provider_rows(frame)) for s in symbols),
+            "iex",
         )
 
 
@@ -246,6 +247,7 @@ class CapturingMultiProvider:
             tuple(AlpacaBarMember(
                 s, True, _provider_rows(self._frames.get(s, empty_bars())))
                 for s in symbols),
+            "iex",
         )
 
 
@@ -336,6 +338,27 @@ def test_multi_upserts_nothing_for_an_empty_frame(tmp_path):
     assert cache.load("NOSUCH", "15m").empty
 
 
+def test_commit_batch_marks_each_upserted_frame(make_bars):
+    from nakagai.data.sync import _commit_batch
+
+    class RecordingCache:
+        def __init__(self):
+            self.frames = []
+
+        def upsert(self, symbol, timeframe, frame):
+            self.frames.append(frame)
+            return len(frame)
+
+    cache = RecordingCache()
+    result = AlpacaBarBatchResult(
+        ("SPY",),
+        (AlpacaBarMember("SPY", True, _provider_rows(make_bars(3))),),
+        "sip",
+    )
+    _commit_batch(cache, "1d", ["SPY"], result, {})
+    assert [f.attrs["feed"] for f in cache.frames] == ["sip"]
+
+
 def test_multi_raises_when_provider_omits_a_requested_member(tmp_path):
     """Omission is an operational failure, not the successful zero-row answer
     represented by a present member with an explicit empty row sequence."""
@@ -348,6 +371,7 @@ def test_multi_raises_when_provider_omits_a_requested_member(tmp_path):
             return AlpacaBarBatchResult(
                 symbols,
                 [AlpacaBarMember(symbols[0], False, [])],
+                "iex",
             )
 
     with pytest.raises(ValueError, match="provider omitted requested symbol 'NOSUCH'"):

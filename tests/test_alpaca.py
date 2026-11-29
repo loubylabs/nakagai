@@ -54,7 +54,7 @@ def test_fetch_paginates_and_normalizes():
 
 
 def test_public_row_converter_normalizes_provider_rows():
-    frame = frame_from_rows(PAGE1["bars"])
+    frame = frame_from_rows(PAGE1["bars"], feed="iex")
     assert list(frame.columns) == ["open", "high", "low", "close", "volume"]
     assert frame.index.tolist() == [
         pd.Timestamp("2026-06-01 13:30", tz="UTC"),
@@ -234,7 +234,7 @@ def test_batch_results_deep_copy_and_freeze_direct_construction():
     rows = [row]
     members = [AlpacaBarMember("SPY", True, rows)]
 
-    result = AlpacaBarBatchResult(requested, members)
+    result = AlpacaBarBatchResult(requested, members, "iex")
 
     requested.append("QQQ")
     members.clear()
@@ -428,7 +428,7 @@ def test_fetch_bars_multi_with_no_symbols_makes_no_request():
     assert p.fetch_bars_multi([], "15m",
                               pd.Timestamp("2026-06-01", tz="UTC"),
                               pd.Timestamp("2026-06-02", tz="UTC")) == (
-        AlpacaBarBatchResult((), ()))
+        AlpacaBarBatchResult((), (), "iex"))
     assert captured == []
 
 
@@ -520,6 +520,27 @@ def test_a_naive_daily_window_is_read_as_utc():
     _clocked_multi(multi).fetch_bars_multi(["SPY"], "1d", naive_start, naive_end)
     assert multi[0].url.params["start"] == expected_start
     assert multi[0].url.params["end"] == expected_end
+
+
+def test_frame_from_rows_requires_and_records_the_feed():
+    assert frame_from_rows(PAGE1["bars"], feed="sip").attrs == {"feed": "sip"}
+    assert frame_from_rows([], feed="iex").attrs == {"feed": "iex"}
+    with pytest.raises(TypeError):
+        frame_from_rows(PAGE1["bars"])
+
+
+def test_fetches_mark_their_frames():
+    for timeframe, feed in (("15m", "iex"), ("1d", "sip")):
+        assert FEEDS[timeframe] == feed
+        assert _clocked([]).fetch_bars("SPY", timeframe, START, END).attrs == {"feed": feed}
+        assert _clocked_multi([]).fetch_bars_multi(
+            ["SPY"], timeframe, START, END).feed == feed
+    # the no-symbol and clamped-empty returns still name the feed
+    assert _clocked_multi([]).fetch_bars_multi([], "1d", START, END).feed == "sip"
+    inside = NOW - timedelta(minutes=5)
+    assert _clocked([]).fetch_bars("SPY", "1d", inside, NOW).attrs == {"feed": "sip"}
+    assert _clocked_multi([]).fetch_bars_multi(
+        ["SPY"], "1d", inside, NOW).feed == "sip"
 
 
 @pytest.mark.parametrize("timeframe", ["15m", "1h"])

@@ -43,6 +43,7 @@ class AlpacaBarBatchResult:
 
     requested: tuple[str, ...]
     members: tuple[AlpacaBarMember, ...]
+    feed: str
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "requested", tuple(self.requested))
@@ -70,15 +71,19 @@ def _utc(value) -> pd.Timestamp:
     return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp
 
 
-def frame_from_rows(rows: list[Mapping[str, object]]) -> pd.DataFrame:
-    """Alpaca's raw bar dicts to the canonical schema. One implementation,
+def frame_from_rows(rows: list[Mapping[str, object]], *, feed: str) -> pd.DataFrame:
+    """Alpaca's raw bar dicts to the canonical schema, marked with the feed
+    they came from (`attrs["feed"]`, empty frames too). One implementation,
     shared by the single-symbol and multi-symbol fetches."""
     if not rows:
-        return empty_bars()
-    df = pd.DataFrame(rows).rename(
-        columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
-    df.index = pd.DatetimeIndex(pd.to_datetime(df.pop("t"), utc=True), name="ts")
-    return validate_bars(df)
+        frame = empty_bars()
+    else:
+        df = pd.DataFrame(rows).rename(
+            columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+        df.index = pd.DatetimeIndex(pd.to_datetime(df.pop("t"), utc=True), name="ts")
+        frame = validate_bars(df)
+    frame.attrs["feed"] = feed
+    return frame
 
 
 class AlpacaProvider(DataProvider):
@@ -142,7 +147,7 @@ class AlpacaProvider(DataProvider):
                 "(e.g. `set -a; source .env.local; set +a`) before running this command")
         start, end = _utc(start), self._window(timeframe, end)
         if end <= start:
-            return empty_bars()
+            return frame_from_rows([], feed=FEEDS[timeframe])
         headers = {"APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret}
         params = {
             "timeframe": _TF[timeframe],
@@ -161,7 +166,7 @@ class AlpacaProvider(DataProvider):
             if not token:
                 break
             params["page_token"] = token
-        return frame_from_rows(rows)
+        return frame_from_rows(rows, feed=FEEDS[timeframe])
 
     def fetch_bars_multi(self, symbols: list[str], timeframe: str,
                          start: pd.Timestamp,
@@ -182,7 +187,7 @@ class AlpacaProvider(DataProvider):
             raise ValueError(f"unsupported timeframe {timeframe}")
         wanted = list(dict.fromkeys(s.upper() for s in symbols if s))
         if not wanted:
-            return AlpacaBarBatchResult((), ())
+            return AlpacaBarBatchResult((), (), FEEDS[timeframe])
         if len(wanted) > self.max_symbols_per_request:
             raise ValueError(
                 "fetch_bars_multi accepts at most "
@@ -248,4 +253,5 @@ class AlpacaProvider(DataProvider):
                 )
                 for symbol in wanted
             ),
+            feed=FEEDS[timeframe],
         )

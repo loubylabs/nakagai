@@ -251,7 +251,7 @@ def _commit_batch(cache: BarCache, timeframe: str, requested: list[str],
             detail = f"symbols {omitted!r}"
         raise ValueError(f"provider omitted requested {detail}")
     for member in result.members:
-        frame = frame_from_rows(list(member.rows))
+        frame = frame_from_rows(list(member.rows), feed=result.feed)
         if not frame.empty:
             written[member.symbol] = cache.upsert(
                 member.symbol, timeframe, frame)
