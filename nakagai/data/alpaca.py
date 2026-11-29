@@ -1,9 +1,10 @@
-"""Deep intraday history via Alpaca Market Data v2 (free tier, IEX feed)."""
+"""Bar history via Alpaca Market Data v2 on the free plan: daily bars from SIP, intraday from IEX (`FEEDS`)."""
 
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from types import MappingProxyType
 
 import httpx
@@ -13,6 +14,9 @@ from nakagai.data.base import DataProvider
 from nakagai.data.schema import empty_bars, validate_bars
 
 _TF = {"15m": "15Min", "1h": "1Hour", "1d": "1Day"}
+FEEDS: Mapping[str, str] = MappingProxyType({"15m": "iex", "1h": "iex", "1d": "sip"})
+# The free plan serves SIP only for data older than 15 minutes; one minute of margin.
+SIP_DELAY = timedelta(minutes=16)
 _BASE = "https://data.alpaca.markets"
 _MAX_429_RETRIES = 5
 
@@ -74,7 +78,8 @@ def frame_from_rows(rows: list[Mapping[str, object]]) -> pd.DataFrame:
 class AlpacaProvider(DataProvider):
     def __init__(self, key_id: str | None = None, secret: str | None = None, client: httpx.Client | None = None,
                  min_interval: float = 0.35, sleep=time.sleep,
-                 max_symbols_per_request: int = 100):
+                 max_symbols_per_request: int = 100,
+                 clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")):
         # Credentials come from explicit args or the environment; this module
         # reads no platform settings so it can ship in the standalone core.
         self.key_id = key_id or os.environ.get("ALPACA_KEY_ID", "")
@@ -90,6 +95,14 @@ class AlpacaProvider(DataProvider):
         # pages at 15m over a 40-day window (roughly 740 bars per symbol), which
         # is what the scan loop asks for. Alpaca documents no symbol cap.
         self.max_symbols_per_request = max(1, int(max_symbols_per_request))
+        self._clock = clock
+
+    def _window(self, timeframe: str, end) -> pd.Timestamp:
+        """The request end: SIP timeframes never reach inside the delay."""
+        end = pd.Timestamp(end)
+        if FEEDS[timeframe] == "sip":
+            return min(end, self._clock() - SIP_DELAY)
+        return end
 
     def _get(self, url: str, params: dict, headers: dict) -> httpx.Response:
         """Paced GET that sleeps through 429s instead of failing the symbol.
@@ -121,13 +134,16 @@ class AlpacaProvider(DataProvider):
             raise RuntimeError(
                 "Alpaca credentials not set: export ALPACA_KEY_ID and ALPACA_SECRET_KEY "
                 "(e.g. `set -a; source .env.local; set +a`) before running this command")
+        end = self._window(timeframe, end)
+        if end <= start:
+            return empty_bars()
         headers = {"APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret}
         params = {
             "timeframe": _TF[timeframe],
             "start": start.isoformat(),
             "end": end.isoformat(),
             "adjustment": "split",
-            "feed": "iex",
+            "feed": FEEDS[timeframe],
             "limit": 10_000,
         }
         rows = []
@@ -169,6 +185,7 @@ class AlpacaProvider(DataProvider):
             raise RuntimeError(
                 "Alpaca credentials not set: export ALPACA_KEY_ID and ALPACA_SECRET_KEY "
                 "(e.g. `set -a; source .env.local; set +a`) before running this command")
+        end = self._window(timeframe, end)
         headers = {"APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret}
         rows: dict[str, list[Mapping[str, object]]] = {
             symbol: [] for symbol in wanted}
@@ -180,10 +197,10 @@ class AlpacaProvider(DataProvider):
             "start": start.isoformat(),
             "end": end.isoformat(),
             "adjustment": "split",
-            "feed": "iex",
+            "feed": FEEDS[timeframe],
             "limit": 10_000,
         }
-        while True:
+        while end > start:
             response = self._get(f"{_BASE}/v2/stocks/bars", params, headers)
             payload = response.json()
             if not isinstance(payload, Mapping):
