@@ -17,7 +17,8 @@ from nakagai.data.schema import (
 )
 from nakagai.filelock import file_lock
 
-__all__ = ["BASIS_BAND", "LEGACY_FEED", "BarCache", "MemoryBars", "empty_bars"]
+__all__ = ["BASIS_BAND", "LEGACY_FEED", "BarCache", "MemoryBars", "empty_bars",
+           "starts_after"]
 
 log = logging.getLogger(__name__)
 
@@ -36,13 +37,20 @@ _ATTRS_KEY = b"PANDAS_ATTRS"
 BASIS_BAND = 1.15
 
 
+def _canonical_index(timeframe: str, index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """One New York-midnight key per daily session date; other timeframes as is."""
+    if timeframe != "1d" or not len(index):
+        return index
+    session_dates = index.tz_convert("UTC").tz_localize(None).normalize()
+    return session_dates.tz_localize(EXCHANGE_TZ).tz_convert("UTC")
+
+
 def _canonical_cache_frame(timeframe: str, df: pd.DataFrame) -> pd.DataFrame:
     """Use one New York-midnight key per daily session date."""
     if timeframe != "1d" or df.empty:
         return df
     canonical = df.copy()
-    session_dates = canonical.index.tz_convert("UTC").tz_localize(None).normalize()
-    canonical.index = session_dates.tz_localize(EXCHANGE_TZ).tz_convert("UTC")
+    canonical.index = _canonical_index(timeframe, canonical.index)
     canonical.index.name = "ts"
     return canonical
 
@@ -59,6 +67,21 @@ def _period_keys(timeframe: str, index: pd.DatetimeIndex) -> pd.Index:
         return index
     days = index.tz_convert("UTC").tz_localize(None).normalize()
     return days - pd.to_timedelta(days.weekday, unit="D")
+
+
+def starts_after(timeframe: str, index: pd.DatetimeIndex, first: pd.Timestamp) -> bool:
+    """True when a non-empty `index` begins in a later period than `first`.
+
+    The one comparison BarCache.upsert uses to refuse a feed change that does
+    not reach back to the cached file's first bar; the sync writers ask it
+    before upserting, so the two cannot disagree."""
+    if not len(index):
+        return False
+    head = _period_keys(timeframe, _canonical_index(
+        timeframe, pd.DatetimeIndex([index.min()])))[0]
+    base = _period_keys(timeframe, _canonical_index(
+        timeframe, pd.DatetimeIndex([first])))[0]
+    return head > base
 
 
 def _keyed_opens(timeframe: str, df: pd.DataFrame) -> pd.Series:
@@ -166,8 +189,8 @@ class BarCache:
             stored = existing.attrs.get("feed", LEGACY_FEED) if exists else None
             if (incoming is not None and stored is not None
                     and incoming != stored and not df.empty):
-                if not existing.empty and (_period_keys(timeframe, df.index)[0]
-                                           > _period_keys(timeframe, existing.index)[0]):
+                if not existing.empty and starts_after(
+                        timeframe, df.index, existing.index[0]):
                     log.warning(
                         "%s %s: feed changed from %s to %s, but the incoming "
                         "frame starts %s, after the cached history's first bar "

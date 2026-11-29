@@ -21,9 +21,13 @@ they differ, the file is fetched WHOLE in one request, from the earlier of
 raises or comes back empty leaves the old file whole on its old feed, and the
 next sync tries again; nothing is ever cut to a tail first. So does a frame
 that starts after the file's first bar (the new feed's history is shorter),
-which upsert refuses. A pair leaves `cache.rebased` only once its file records
-the provider's feed: a file the sync could not migrate stays listed as still
-owed a refill, never reads as settled.
+which upsert refuses. Before giving up on such a frame, the writer asks the
+provider once more, over the same window, with its symbol mapping skipped
+(`DataProvider.fetch_bars_unmapped`), because a mapping event can cut a live
+ticker's history short; that frame replaces the file only if it reaches back
+to the file's first bar (see _reach_back). A pair leaves `cache.rebased`
+only once its file records the provider's feed: a file the sync could not
+migrate stays listed as still owed a refill, never reads as settled.
 
 Not every timeframe is fetched. derive_incremental materializes the derived
 ones (nakagai/data/resample.py) from bars the cache already holds, for no
@@ -37,7 +41,7 @@ import pandas as pd
 
 from nakagai.data.base import DataProvider
 from nakagai.data.alpaca import AlpacaBarBatchResult, frame_from_rows
-from nakagai.data.cache import LEGACY_FEED, BarCache
+from nakagai.data.cache import LEGACY_FEED, BarCache, starts_after
 from nakagai.data.resample import DERIVED, resample_bars
 from nakagai.data.schema import WEEK_ALIGNED
 
@@ -71,8 +75,13 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
         fetch_start = min(start, span[0])
     elif not full and span is not None and start >= span[0]:
         fetch_start = span[1]
-    written = cache.upsert(
-        symbol, timeframe, provider.fetch_bars(symbol, timeframe, fetch_start, end))
+    frame = provider.fetch_bars(symbol, timeframe, fetch_start, end)
+    if changed:
+        unmapped = _reach_back(provider, symbol, timeframe, frame, span[0],
+                               fetch_start, end)
+        if unmapped is not None:
+            frame = unmapped
+    written = cache.upsert(symbol, timeframe, frame)
     pair = (symbol, timeframe)
     if pair in cache.rebased:
         refill_start = start if span is None else min(start, span[0])
@@ -83,6 +92,36 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
     if changed or pair in cache.rebased:
         _settle(cache, provider, symbol, timeframe)
     return written
+
+
+def _reach_back(provider, symbol: str, timeframe: str, frame: pd.DataFrame | None,
+                first: pd.Timestamp, start: pd.Timestamp,
+                end: pd.Timestamp) -> pd.DataFrame | None:
+    """The unmapped frame to migrate a refused feed change with, or None.
+
+    Asked only for a feed change's whole fetch that came back non-empty but
+    starting after the cached file's first bar `first` (starts_after, the
+    comparison upsert refuses on). The provider is then asked once, over the
+    same window, with its symbol mapping skipped (fetch_bars_unmapped; a
+    provider without that read, typed or duck-typed, returns None). The frame
+    is used only if it names the provider's feed and reaches back to `first`.
+
+    Covering the file's own first bar is also the guard against a reused
+    ticker: the unmapped read can return another listing's history under the
+    same string, and is accepted only when it reproduces the whole span the
+    cache already attributes to this ticker, never when it merely differs."""
+    if frame is None or frame.empty or not starts_after(timeframe, frame.index, first):
+        return None
+    read = getattr(provider, "fetch_bars_unmapped", None)
+    unmapped = read(symbol, timeframe, start, end) if read is not None else None
+    if (unmapped is None or unmapped.empty
+            or unmapped.attrs.get("feed") != provider.feed(timeframe)
+            or starts_after(timeframe, unmapped.index, first)):
+        return None
+    log.info("%s %s: the mapped history starts %s, after the cached first bar "
+             "%s; the unmapped read reaches back and replaces the file",
+             symbol, timeframe, frame.index.min().isoformat(), first.isoformat())
+    return unmapped
 
 
 def _feed_changed(cache: BarCache, provider, symbol: str, timeframe: str) -> bool:
@@ -244,8 +283,10 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
     ceil(N / max_symbols_per_request) logical requests for N such files. Each
     request is all-or-nothing, so one that raises leaves its files whole on
     their old feed, and files committed by earlier requests stay migrated. A
-    member the request could not migrate (no bars, or bars starting after the
-    file's first) stays in `cache.rebased`.
+    member whose bars start after the file's first gets one single-symbol
+    unmapped read after its chunk commits (_reach_back); the chunk is never
+    re-requested. A member still not migrated (no bars, or no unmapped frame
+    reaching back) stays in `cache.rebased`.
 
     A symbol whose upsert found the price basis moved is refilled after its
     chunk commits: the chunk's rebased symbols share one batched whole-range
@@ -260,10 +301,10 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
                and _feed_changed(cache, provider, sym, timeframe)]
     migrating = set(changed)
     rest = [sym for sym in wanted if sym not in migrating]
-    groups = []
+    groups: list[tuple[pd.Timestamp, list[str], bool]] = []
     if full:
         if rest:
-            groups.append((start, rest))
+            groups.append((start, rest, False))
     else:
         warm: dict[str, pd.Timestamp] = {}
         cold: list[str] = []
@@ -274,19 +315,27 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
             else:
                 cold.append(sym)
         if warm:
-            groups.append((min(warm.values()), list(warm)))
+            groups.append((min(warm.values()), list(warm), False))
         if cold:
-            groups.append((start, cold))
+            groups.append((start, cold, False))
     if changed:
-        groups.append((min(min(start, spans[sym][0]) for sym in changed), changed))
+        groups.append((min(min(start, spans[sym][0]) for sym in changed),
+                       changed, True))
     written: dict[str, int] = dict.fromkeys(wanted, 0)
     step = max(1, int(provider.max_symbols_per_request))
-    for group_start, group in groups:
+    for group_start, group, whole in groups:
         for offset in range(0, len(group), step):
             chunk = group[offset:offset + step]
             result = provider.fetch_bars_multi(
                 chunk, timeframe, group_start, end)
-            _commit_batch(cache, timeframe, chunk, result, written)
+            frames = _commit_batch(cache, timeframe, chunk, result, written)
+            if whole:
+                for sym in chunk:
+                    first = spans[sym][0]
+                    unmapped = _reach_back(provider, sym, timeframe, frames.get(sym),
+                                           first, min(start, first), end)
+                    if unmapped is not None:
+                        written[sym] = cache.upsert(sym, timeframe, unmapped)
             _refill_rebased(cache, provider, timeframe, chunk, spans,
                             start, group_start, end, written)
             for sym in chunk:
@@ -318,8 +367,9 @@ def _refill_rebased(cache: BarCache, provider, timeframe: str,
 
 def _commit_batch(cache: BarCache, timeframe: str, requested: list[str],
                   result: AlpacaBarBatchResult,
-                  written: dict[str, int]) -> None:
-    """Validate and commit one completed logical provider request."""
+                  written: dict[str, int]) -> dict[str, pd.DataFrame]:
+    """Validate and commit one completed logical provider request. Returns
+    each member's non-empty frame as handed to upsert."""
     expected = tuple(requested)
     if result.requested != expected:
         raise ValueError(
@@ -336,8 +386,11 @@ def _commit_batch(cache: BarCache, timeframe: str, requested: list[str],
         else:
             detail = f"symbols {omitted!r}"
         raise ValueError(f"provider omitted requested {detail}")
+    frames: dict[str, pd.DataFrame] = {}
     for member in result.members:
         frame = frame_from_rows(list(member.rows), feed=result.feed)
         if not frame.empty:
+            frames[member.symbol] = frame
             written[member.symbol] = cache.upsert(
                 member.symbol, timeframe, frame)
+    return frames

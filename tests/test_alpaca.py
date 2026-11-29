@@ -566,3 +566,66 @@ def test_intraday_requests_send_iex_and_are_never_clamped(timeframe):
     _clocked_multi(multi).fetch_bars_multi(["SPY"], timeframe, START, NOW)
     assert multi[0].url.params["feed"] == "iex"
     assert multi[0].url.params["end"] == NOW.isoformat()
+
+
+# -- the unmapped read: the same request with symbol mapping skipped -----------
+
+def test_ordinary_fetches_never_skip_symbol_mapping():
+    captured = []
+    _clocked(captured).fetch_bars("SPY", "1d", START, END)
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["SPY"], "1d", START, END)
+    assert all("asof" not in r.url.params for r in captured + multi)
+
+
+def test_the_unmapped_read_sends_asof_dash_on_every_page():
+    captured = []
+    frame = _clocked(captured).fetch_bars_unmapped("SPY", "15m", START, END)
+    assert len(captured) == 2, "paginated like fetch_bars"
+    assert [r.url.params["asof"] for r in captured] == ["-", "-"]
+    assert captured[1].url.params["page_token"] == "tok123"
+    assert len(frame) == 3
+    assert frame.attrs == {"feed": "iex"}
+
+
+def test_the_unmapped_read_keeps_the_feed_and_the_clamp():
+    captured = []
+    plain = []
+    frame = _clocked(captured).fetch_bars_unmapped("SPY", "1d", START, NOW)
+    _clocked(plain).fetch_bars("SPY", "1d", START, NOW)
+    params = dict(captured[0].url.params)
+    assert params.pop("asof") == "-"
+    assert params == dict(plain[0].url.params), "only asof differs"
+    assert params["feed"] == "sip"
+    assert params["end"] == (NOW - timedelta(minutes=16)).isoformat()
+    assert captured[0].url.path == "/v2/stocks/SPY/bars"
+    assert frame.attrs == {"feed": "sip"}
+
+
+def test_the_unmapped_read_inside_the_delay_makes_no_request():
+    captured = []
+    frame = _clocked(captured).fetch_bars_unmapped(
+        "SPY", "1d", NOW - timedelta(minutes=5), NOW)
+    assert captured == []
+    assert frame.empty and frame.attrs == {"feed": "sip"}
+
+
+def test_the_unmapped_read_waits_out_a_429():
+    captured, slept = [], []
+    p = AlpacaProvider(key_id="k", secret="s",
+                       client=_rate_limited_client(captured, fail_times=1, retry_after="2"),
+                       sleep=slept.append)
+    frame = p.fetch_bars_unmapped("SPY", "15m", START, END)
+    assert len(frame) == 1
+    assert 2.0 in slept
+    assert all(r.url.params["asof"] == "-" for r in captured)
+
+
+def test_a_provider_has_no_unmapped_read_by_default():
+    from nakagai.data.base import DataProvider
+
+    class Plain(DataProvider):
+        def fetch_bars(self, symbol, timeframe, start, end):
+            raise AssertionError("not called")
+
+    assert Plain().fetch_bars_unmapped("SPY", "1d", START, END) is None

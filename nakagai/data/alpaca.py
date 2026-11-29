@@ -142,6 +142,15 @@ class AlpacaProvider(DataProvider):
         raise AssertionError("unreachable")
 
     def fetch_bars(self, symbol, timeframe, start, end):
+        return self._fetch(symbol, timeframe, start, end, {})
+
+    def fetch_bars_unmapped(self, symbol, timeframe, start, end):
+        """The same request with `asof=-`, which skips Alpaca's symbol mapping.
+        By default Alpaca maps a ticker as of today, which can cut its history
+        at a mapping event; see DataProvider.fetch_bars_unmapped."""
+        return self._fetch(symbol, timeframe, start, end, {"asof": "-"})
+
+    def _fetch(self, symbol, timeframe, start, end, extra: dict):
         if timeframe not in _TF:
             raise ValueError(f"unsupported timeframe {timeframe}")
         if not self.key_id or not self.secret:
@@ -159,6 +168,7 @@ class AlpacaProvider(DataProvider):
             "adjustment": "split",
             "feed": FEEDS[timeframe],
             "limit": 10_000,
+            **extra,
         }
         rows = []
         while True:
