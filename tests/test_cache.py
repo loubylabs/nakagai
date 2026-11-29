@@ -328,6 +328,8 @@ def test_a_tail_on_another_feed_writes_nothing_and_owes_a_refill(
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1
     assert all(word in warnings[0] for word in ("SPY", "1d", "iex", "sip"))
+    assert stored.index[0].isoformat() in warnings[0], "the file's first bar"
+    assert tail.index[0].isoformat() in warnings[0], "the frame's first bar"
 
 
 def test_a_sip_file_meeting_a_sip_frame_merges(tmp_path, make_bars):

@@ -110,8 +110,10 @@ class BarCache:
         # (symbol, timeframe) pairs whose file upsert replaced because the
         # price basis moved or the feed changed, or kept whole because a feed
         # change arrived as a tail, and that no caller has refilled yet. The writers
-        # in nakagai/data/sync.py refill and discard in the same call; a
-        # caller with its own provider loop drains this itself.
+        # in nakagai/data/sync.py refill in the same call and discard a pair only
+        # once its file is on the provider's feed; a file the provider could not
+        # migrate stays listed. A caller with its own provider loop drains this
+        # itself.
         self.rebased: set[tuple[str, str]] = set()
 
     def path(self, symbol: str, timeframe: str) -> Path:
@@ -146,7 +148,9 @@ class BarCache:
         from the last bar) writes nothing: the file stays whole on its old
         feed, the pair joins `self.rebased` so its owner refills it, and the
         return is 0. The sync writers fetch a feed change whole up front
-        (nakagai/data/sync.py), so this rule only ever catches other writers.
+        (nakagai/data/sync.py), so they meet this rule only when the new
+        feed's history begins after the file's first bar; the pair then stays
+        listed until a later fetch reaches back.
         An empty frame never replaces, whatever its feed: a symbol the new
         feed has no bars for keeps its history and its old marker. A frame
         naming no feed merges and keeps the stored marker.
@@ -166,9 +170,10 @@ class BarCache:
                                            > _period_keys(timeframe, existing.index)[0]):
                     log.warning(
                         "%s %s: feed changed from %s to %s, but the incoming "
-                        "frame starts after the cached history; keeping the "
-                        "cached bars until a whole refill",
-                        symbol, timeframe, stored, incoming)
+                        "frame starts %s, after the cached history's first bar "
+                        "%s; keeping the cached bars until a whole refill",
+                        symbol, timeframe, stored, incoming,
+                        df.index[0].isoformat(), existing.index[0].isoformat())
                     self.rebased.add((symbol, timeframe))
                     return 0
                 log.warning(

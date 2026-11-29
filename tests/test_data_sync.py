@@ -584,7 +584,7 @@ def test_multi_an_empty_member_keeps_its_file_and_the_others_migrate(
     _assert_sip_whole(cache, "AAPL", history)
     _assert_sip_whole(cache, "MSFT", history)
     _assert_iex_whole(cache, "GONE", history)
-    assert cache.rebased == set()
+    assert cache.rebased == {("GONE", "1d")}, "still on iex, so still owed"
 
 
 def test_multi_an_omitted_member_raises_before_any_file_in_its_chunk_changes(
@@ -603,20 +603,90 @@ def test_multi_an_omitted_member_raises_before_any_file_in_its_chunk_changes(
     assert cache.rebased == set()
 
 
-def test_a_symbol_the_new_feed_has_nothing_for_keeps_its_file(tmp_path, make_bars):
+@pytest.mark.parametrize("multi", [False, True])
+def test_a_symbol_the_new_feed_has_nothing_for_keeps_its_file(
+        tmp_path, make_bars, caplog, multi):
     """Delisted or renamed: the new feed returns no bars. The stored file and
-    its iex marker stay, so the refill check still lists it as stale."""
+    its iex marker stay, and the pair stays in cache.rebased: the file is still
+    owed a refill, which a caller must be able to tell from a settled one."""
     history = make_bars(20, timeframe="1d", start=DAILY_START)
     cache = BarCache(tmp_path)
     cache.upsert("GONE", "1d", history)
 
     p = FeedProvider(history.iloc[:0], "sip")
-    fetch_incremental(cache, p, "GONE", "1d", history.index[0], history.index[-1])
-    fetch_incremental_multi(cache, p, ["GONE"], "1d",
-                            history.index[0], history.index[-1])
+    with caplog.at_level("WARNING", logger="nakagai.data"):
+        if multi:
+            fetch_incremental_multi(cache, p, ["GONE"], "1d",
+                                    history.index[0], history.index[-1])
+        else:
+            fetch_incremental(cache, p, "GONE", "1d",
+                              history.index[0], history.index[-1])
 
     pd.testing.assert_frame_equal(cache.load("GONE", "1d"), history, check_freq=False)
     assert cache.feed("GONE", "1d") == "iex"
+    assert cache.rebased == {("GONE", "1d")}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert all(word in warnings[0] for word in ("GONE", "1d", "iex", "sip",
+                                                history.index[0].isoformat()))
+
+
+def _shallow_sip(history, sessions):
+    """The new feed's history for the same symbol, starting `sessions` later."""
+    return history.iloc[sessions:]
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_a_whole_fetch_the_cache_refuses_leaves_the_pair_owed(
+        tmp_path, make_bars, caplog, multi):
+    """The new feed's history begins after the file's first bar, so the whole
+    fetch upsert receives is still a tail: nothing is written, the file stays
+    whole on iex, and the pair stays in cache.rebased with one warning naming
+    both feeds and both first bars. Reading it as settled would pass stale
+    bars off as fresh."""
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+    p = FeedProvider(_shallow_sip(history, 5), "sip")
+
+    with caplog.at_level("WARNING", logger="nakagai.data"):
+        if multi:
+            assert fetch_incremental_multi(
+                cache, p, ["SPY"], "1d",
+                history.index[0], history.index[-1]) == {"SPY": 0}
+        else:
+            assert fetch_incremental(cache, p, "SPY", "1d",
+                                     history.index[0], history.index[-1]) == 0
+
+    assert len(p.calls) == 1, "a second fetch over the same range buys nothing"
+    _assert_iex_whole(cache, "SPY", history)
+    assert cache.rebased == {("SPY", "1d")}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert all(word in warnings[0] for word in (
+        "SPY", "1d", "iex", "sip",
+        history.index[0].isoformat(), history.index[5].isoformat()))
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_a_refused_pair_migrates_once_the_provider_reaches_back(
+        tmp_path, make_bars, multi):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+    shallow = FeedProvider(_shallow_sip(history, 5), "sip")
+    deep = FeedProvider(history, "sip")
+
+    for p in (shallow, deep):
+        if multi:
+            fetch_incremental_multi(cache, p, ["SPY"], "1d",
+                                    history.index[5], history.index[-1])
+        else:
+            fetch_incremental(cache, p, "SPY", "1d",
+                              history.index[5], history.index[-1])
+        if p is shallow:
+            assert cache.rebased == {("SPY", "1d")}
+
+    assert deep.calls[0][2] == history.index[0]
+    _assert_sip_whole(cache, "SPY", history)
     assert cache.rebased == set()
 
 
