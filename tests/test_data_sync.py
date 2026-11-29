@@ -240,6 +240,9 @@ class CapturingMultiProvider:
         self.calls: list[tuple] = []
         self.max_symbols_per_request = max_symbols_per_request
 
+    def feed(self, timeframe):
+        return "iex"
+
     def fetch_bars_multi(self, symbols, timeframe, start, end):
         self.calls.append((tuple(symbols), timeframe, start, end))
         return AlpacaBarBatchResult(
@@ -374,23 +377,30 @@ def test_commit_batch_lands_a_marked_file(tmp_path, make_bars):
 
 
 # -- a feed change --------------------------------------------------------------
-# A daily file written from IEX meets a SIP fetch. upsert replaces it and lists
-# it in cache.rebased, so the split refill restores the whole range on the new
-# feed in the same call.
+# A daily file written from IEX meets a provider serving SIP. The writers decide
+# before fetching: the file is fetched whole, from the earlier of `start` and its
+# own first bar, in one call, and only that whole frame replaces it. A request
+# that raises or comes back empty leaves the old file whole and on its old feed.
 
 DAILY_START = "2026-06-01 04:00"            # New York midnight, the cache's 1d key
 
 
 class FeedProvider(DataProvider):
-    """Serves slices of one fixed history, every frame marked with `feed`."""
+    """Serves slices of one fixed history, every frame marked with `served`."""
     name = "feed"
 
-    def __init__(self, history, feed, *, max_symbols_per_request=100):
+    def __init__(self, history, served, *, max_symbols_per_request=100,
+                 empty=(), omit=()):
         self.history = history
-        self.feed = feed
+        self.served = served
         self.calls: list[tuple] = []
         self.fail_after: int | None = None
         self.max_symbols_per_request = max_symbols_per_request
+        self.empty = set(empty)
+        self.omit = set(omit)
+
+    def feed(self, timeframe):
+        return self.served
 
     def _slice(self, start, end):
         if self.fail_after is not None and len(self.calls) > self.fail_after:
@@ -401,53 +411,195 @@ class FeedProvider(DataProvider):
     def fetch_bars(self, symbol, timeframe, start, end):
         self.calls.append((symbol, timeframe, start, end))
         frame = self._slice(start, end)
-        frame.attrs["feed"] = self.feed
+        frame.attrs["feed"] = self.served
         return frame
 
     def fetch_bars_multi(self, symbols, timeframe, start, end):
         self.calls.append((tuple(symbols), timeframe, start, end))
-        frame = self._slice(start, end)
+        rows = _provider_rows(self._slice(start, end))
         return AlpacaBarBatchResult(
             tuple(symbols),
-            tuple(AlpacaBarMember(s, True, _provider_rows(frame)) for s in symbols),
-            self.feed,
+            tuple(AlpacaBarMember(s, s not in self.omit,
+                                  () if s in self.empty else rows)
+                  for s in symbols),
+            self.served,
         )
 
 
-def test_fetch_incremental_refills_whole_after_a_feed_change(tmp_path, make_bars):
-    history = make_bars(20, timeframe="1d", start=DAILY_START)
+def _iex_daily(cache, make_bars, symbols, n=20):
+    history = make_bars(n, timeframe="1d", start=DAILY_START)
+    for symbol in symbols:
+        cache.upsert(symbol, "1d", history)                     # unmarked: iex
+    return history
+
+
+def _assert_iex_whole(cache, symbol, history):
+    pd.testing.assert_frame_equal(cache.load(symbol, "1d"), history, check_freq=False)
+    assert cache.feed(symbol, "1d") == "iex"
+
+
+def _assert_sip_whole(cache, symbol, history):
+    pd.testing.assert_frame_equal(cache.load(symbol, "1d"), history, check_freq=False)
+    assert cache.feed(symbol, "1d") == "sip"
+
+
+def test_fetch_incremental_migrates_a_feed_change_in_one_whole_fetch(tmp_path, make_bars):
     cache = BarCache(tmp_path)
-    cache.upsert("SPY", "1d", history)                          # unmarked: iex
-    first = history.index[0]
+    history = _iex_daily(cache, make_bars, ["SPY"])
     start = history.index[5]                                    # later than the file
 
     p = FeedProvider(history, "sip")
     fetch_incremental(cache, p, "SPY", "1d", start, history.index[-1])
 
-    assert p.calls[0][2] == history.index[-1], "the warm call resumed at the last bar"
-    assert p.calls[1][2] == first, "the refill starts at the old first bar"
-    loaded = cache.load("SPY", "1d")
-    pd.testing.assert_frame_equal(loaded, history, check_freq=False)
-    assert cache.feed("SPY", "1d") == "sip"
+    assert p.calls == [("SPY", "1d", history.index[0], history.index[-1])], \
+        "one call, from the file's own first bar"
+    _assert_sip_whole(cache, "SPY", history)
     assert cache.rebased == set()
 
 
-def test_multi_refills_whole_after_a_feed_change(tmp_path, make_bars):
-    history = make_bars(20, timeframe="1d", start=DAILY_START)
+def test_full_still_reaches_back_to_the_files_first_bar(tmp_path, make_bars):
     cache = BarCache(tmp_path)
-    for symbol in ("AAPL", "MSFT"):
-        cache.upsert(symbol, "1d", history)                     # unmarked: iex
+    history = _iex_daily(cache, make_bars, ["SPY"])
 
     p = FeedProvider(history, "sip")
+    fetch_incremental(cache, p, "SPY", "1d", history.index[5], history.index[-1],
+                      full=True)
+
+    assert p.calls[0][2] == history.index[0]
+    _assert_sip_whole(cache, "SPY", history)
+
+
+def test_a_provider_on_the_same_feed_resumes_from_the_last_bar(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+
+    p = FeedProvider(history, "iex")
+    fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
+
+    assert p.calls == [("SPY", "1d", history.index[-1], history.index[-1])]
+    _assert_iex_whole(cache, "SPY", history)
+
+
+def test_a_raising_whole_fetch_leaves_the_iex_file_whole(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+
+    p = FeedProvider(history, "sip")
+    p.fail_after = 0
+    with pytest.raises(httpx.ReadTimeout):
+        fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
+
+    _assert_iex_whole(cache, "SPY", history)
+    assert cache.rebased == set()
+
+
+def test_a_second_run_after_a_failure_completes_the_migration(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+
+    p = FeedProvider(history, "sip")
+    p.fail_after = 0
+    with pytest.raises(httpx.ReadTimeout):
+        fetch_incremental(cache, p, "SPY", "1d", history.index[5], history.index[-1])
+    p.fail_after = None
+    fetch_incremental(cache, p, "SPY", "1d", history.index[5], history.index[-1])
+
+    assert p.calls[-1][2] == history.index[0]
+    _assert_sip_whole(cache, "SPY", history)
+    assert cache.rebased == set()
+
+
+def test_history_older_than_start_survives_the_migration(tmp_path, make_bars):
+    """A deep file (the scan's backfill) meets a shallow sync (hydration's
+    window): every cached session comes back on the new feed."""
+    cache = BarCache(tmp_path)
+    _iex_daily(cache, make_bars, ["SPY"], n=730)
+    history = make_bars(730, timeframe="1d", start=DAILY_START)
+    first, last = cache.coverage("SPY", "1d")
+
+    p = FeedProvider(history, "sip")
+    fetch_incremental(cache, p, "SPY", "1d", history.index[-400], history.index[-1])
+
+    loaded = cache.load("SPY", "1d")
+    assert len(loaded) == 730
+    assert (loaded.index[0], loaded.index[-1]) == (first, last)
+    assert cache.feed("SPY", "1d") == "sip"
+    assert len(p.calls) == 1
+
+
+def test_multi_migrates_a_feed_change_in_one_whole_batch(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["AAPL", "MSFT"])
+    p = FeedProvider(history, "sip")
     fetch_incremental_multi(cache, p, ["AAPL", "MSFT"], "1d",
+                            history.index[5], history.index[-1])
+
+    assert p.calls == [(("AAPL", "MSFT"), "1d", history.index[0],
+                        history.index[-1])], "one batched whole request, no tail"
+    for symbol in ("AAPL", "MSFT"):
+        _assert_sip_whole(cache, symbol, history)
+    assert cache.rebased == set()
+
+
+def test_multi_splits_changed_files_out_of_the_warm_tail_batch(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["OLD"])
+    marked = history.copy()
+    marked.attrs["feed"] = "sip"
+    cache.upsert("NEW", "1d", marked)
+
+    p = FeedProvider(history, "sip")
+    fetch_incremental_multi(cache, p, ["NEW", "OLD"], "1d",
+                            history.index[5], history.index[-1])
+
+    by_start = {call[2]: call[0] for call in p.calls}
+    assert by_start == {history.index[-1]: ("NEW",), history.index[0]: ("OLD",)}
+    for symbol in ("NEW", "OLD"):
+        _assert_sip_whole(cache, symbol, history)
+
+
+def test_multi_a_failing_request_leaves_its_files_whole_and_migrates_the_others(
+        tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["AAPL", "MSFT"])
+    p = FeedProvider(history, "sip", max_symbols_per_request=1)
+    p.fail_after = 1                        # the first chunk lands, the second raises
+    with pytest.raises(httpx.ReadTimeout):
+        fetch_incremental_multi(cache, p, ["AAPL", "MSFT"], "1d",
+                                history.index[0], history.index[-1])
+
+    _assert_sip_whole(cache, "AAPL", history)
+    _assert_iex_whole(cache, "MSFT", history)
+    assert cache.rebased == set()
+
+
+def test_multi_an_empty_member_keeps_its_file_and_the_others_migrate(
+        tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["AAPL", "GONE", "MSFT"])
+    p = FeedProvider(history, "sip", empty={"GONE"})
+    fetch_incremental_multi(cache, p, ["AAPL", "GONE", "MSFT"], "1d",
                             history.index[0], history.index[-1])
 
-    assert p.calls[1] == (("AAPL", "MSFT"), "1d", history.index[0],
-                          history.index[-1])
-    for symbol in ("AAPL", "MSFT"):
-        pd.testing.assert_frame_equal(cache.load(symbol, "1d"), history,
-                                      check_freq=False)
-        assert cache.feed(symbol, "1d") == "sip"
+    _assert_sip_whole(cache, "AAPL", history)
+    _assert_sip_whole(cache, "MSFT", history)
+    _assert_iex_whole(cache, "GONE", history)
+    assert cache.rebased == set()
+
+
+def test_multi_an_omitted_member_raises_before_any_file_in_its_chunk_changes(
+        tmp_path, make_bars):
+    """Omission fails the whole request (see the test below), and nothing in
+    the request had been cut to a tail first."""
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["AAPL", "NOSUCH"])
+    p = FeedProvider(history, "sip", omit={"NOSUCH"})
+    with pytest.raises(ValueError, match="provider omitted requested symbol 'NOSUCH'"):
+        fetch_incremental_multi(cache, p, ["AAPL", "NOSUCH"], "1d",
+                                history.index[0], history.index[-1])
+
+    _assert_iex_whole(cache, "AAPL", history)
+    _assert_iex_whole(cache, "NOSUCH", history)
     assert cache.rebased == set()
 
 
@@ -468,27 +620,23 @@ def test_a_symbol_the_new_feed_has_nothing_for_keeps_its_file(tmp_path, make_bar
     assert cache.rebased == set()
 
 
-def test_a_failed_feed_refill_leaves_a_short_file_the_next_sync_backfills(
+def test_a_tail_written_by_another_writer_is_refilled_whole_and_atomically(
         tmp_path, make_bars):
-    """The warm call replaced the file with its tail, then the refill failed.
-    The pair stays rebased and the error propagates. The short file is already
-    on the new feed, so only its history before the next call's `start` comes
-    back: a refill that fails is re-run, never trusted."""
-    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    """A caller with its own batch loop upserts a tail on the new feed. The
+    file stays whole on its old feed and the pair is owed; the refill through
+    fetch_incremental then migrates it in one whole fetch."""
     cache = BarCache(tmp_path)
-    cache.upsert("SPY", "1d", history)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+    tail = history.iloc[-1:].copy()
+    tail.attrs["feed"] = "sip"
+    cache.upsert("SPY", "1d", tail)
+    _assert_iex_whole(cache, "SPY", history)
+    assert cache.rebased == {("SPY", "1d")}
 
     p = FeedProvider(history, "sip")
-    p.fail_after = 1                        # the tail fetch succeeds, the refill fails
-    with pytest.raises(httpx.ReadTimeout):
-        fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
-    assert cache.rebased == {("SPY", "1d")}
-    assert len(cache.load("SPY", "1d")) == 1
-    assert cache.feed("SPY", "1d") == "sip"
-
-    p.fail_after = None
-    fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
-    pd.testing.assert_frame_equal(cache.load("SPY", "1d"), history, check_freq=False)
+    fetch_incremental(cache, p, "SPY", "1d", history.index[5], history.index[-1],
+                      full=True)
+    _assert_sip_whole(cache, "SPY", history)
     assert cache.rebased == set()
 
 
@@ -499,6 +647,9 @@ def test_multi_raises_when_provider_omits_a_requested_member(tmp_path):
 
     class OmittingProvider:
         max_symbols_per_request = 100
+
+        def feed(self, timeframe):
+            return "iex"
 
         def fetch_bars_multi(self, symbols, timeframe, start, end):
             return AlpacaBarBatchResult(

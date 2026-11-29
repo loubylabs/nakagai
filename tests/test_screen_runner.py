@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from nakagai.data.base import DataProvider
 from nakagai.data.cache import BarCache
 from nakagai.screen.runner import run_screen
 from nakagai.strategies.rules.vocabulary import Term, core_vocabulary
@@ -206,7 +207,7 @@ def test_run_screen_does_not_forward_fill_a_missing_reference_observation(cache)
 def test_run_screen_syncs_each_exact_reference_pair_for_each_target(cache):
     calls = []
 
-    class _Provider:
+    class _Provider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             calls.append((symbol, timeframe))
             return _hourly_bars(np.linspace(10, 20, 60))
@@ -267,7 +268,7 @@ def test_run_screen_syncs_every_symbol_when_providers_given(cache):
     # the request gets the same sync treatment.
     calls = []
 
-    class _Provider:
+    class _Provider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             calls.append((symbol, timeframe))
             return _daily_bars([1.0])
@@ -281,7 +282,7 @@ def test_run_screen_syncs_every_symbol_when_providers_given(cache):
 def test_run_screen_widens_the_1d_sync_window_for_a_long_lookback(cache):
     starts = []
 
-    class _RecordingProvider:
+    class _RecordingProvider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             starts.append(start)
             return _daily_bars([1.0])
@@ -307,7 +308,7 @@ def test_run_screen_syncs_seven_days_of_daily_bars_per_weekly_bar(
 
     monkeypatch.setattr(runner_mod, "derive_incremental", recording_derive)
 
-    class _RecordingProvider:
+    class _RecordingProvider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             calls.append((timeframe, start))
             return _daily_bars([1.0])
@@ -322,7 +323,7 @@ def test_run_screen_syncs_seven_days_of_daily_bars_per_weekly_bar(
 
 
 def test_run_screen_evaluates_cached_bars_when_sync_fails(cache):
-    class _FlakyProvider:
+    class _FlakyProvider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             raise RuntimeError("429 rate limited")
 
@@ -332,18 +333,18 @@ def test_run_screen_evaluates_cached_bars_when_sync_fails(cache):
     assert row["symbol"] == "UP"
     assert row["matched"] is True  # cached bars still evaluate
     assert "sync failed" in row["note"]
-    assert any("sync failed" in e for e in result["errors"])
+    assert any("429 rate limited" in e for e in result["errors"])
 
 
 def test_run_screen_fetches_the_source_and_derives_a_referenced_timeframe(tmp_path):
     cache = BarCache(tmp_path / "derived-cache")
     calls = []
 
-    class _TrappingDerivedProvider:
+    class _TrappingDerivedProvider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             raise AssertionError("derived timeframe must not be fetched")
 
-    class _HourlyProvider:
+    class _HourlyProvider(DataProvider):
         def fetch_bars(self, symbol, timeframe, start, end):
             calls.append((symbol, timeframe))
             return _hourly_bars(np.linspace(1, 96, 96))

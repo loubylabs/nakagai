@@ -290,19 +290,40 @@ def _days(make_bars, n: int) -> pd.DataFrame:
     return make_bars(n, timeframe="1d", start="2026-06-01 04:00")
 
 
-def test_an_unmarked_file_meeting_a_sip_frame_is_replaced_and_rebased(
+def test_an_unmarked_file_meeting_a_whole_sip_frame_is_replaced_and_rebased(
         tmp_path, make_bars, caplog):
     cache = BarCache(tmp_path)
     cache.upsert("SPY", "1d", _days(make_bars, 10))
-    sip = _fed(_days(make_bars, 10).iloc[7:], "sip")            # same opens
+    sip = _fed(_days(make_bars, 12) * 1.01, "sip")             # reaches the first bar
 
     with caplog.at_level("WARNING", logger="nakagai.data.cache"):
-        cache.upsert("SPY", "1d", sip)
+        assert cache.upsert("SPY", "1d", sip) == 12
 
     loaded = cache.load("SPY", "1d")
     pd.testing.assert_frame_equal(loaded, sip, check_freq=False)
     assert loaded.attrs == {"feed": "sip"}
     assert cache.feed("SPY", "1d") == "sip"
+    assert cache.rebased == {("SPY", "1d")}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert all(word in warnings[0] for word in ("SPY", "1d", "iex", "sip"))
+
+
+def test_a_tail_on_another_feed_writes_nothing_and_owes_a_refill(
+        tmp_path, make_bars, caplog):
+    """A writer that resumes from the last bar hands over a tail. Replacing the
+    file with it would throw away the older history for good, so the file is
+    left whole on its old feed and the pair is listed for the whole refill."""
+    cache = BarCache(tmp_path)
+    stored = _days(make_bars, 10)
+    cache.upsert("SPY", "1d", stored)
+    tail = _fed(_days(make_bars, 12).iloc[7:], "sip")
+
+    with caplog.at_level("WARNING", logger="nakagai.data.cache"):
+        assert cache.upsert("SPY", "1d", tail) == 0
+
+    pd.testing.assert_frame_equal(cache.load("SPY", "1d"), stored, check_freq=False)
+    assert cache.feed("SPY", "1d") == "iex"
     assert cache.rebased == {("SPY", "1d")}
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1

@@ -474,6 +474,19 @@ def test_feeds_is_the_one_read_only_table():
     assert SIP_DELAY == timedelta(minutes=16)
 
 
+def test_the_provider_names_its_feed_per_timeframe():
+    from nakagai.data.base import DataProvider
+
+    provider = AlpacaProvider(key_id="k", secret="s")
+    assert {tf: provider.feed(tf) for tf in FEEDS} == dict(FEEDS)
+
+    class Unnamed(DataProvider):
+        def fetch_bars(self, symbol, timeframe, start, end):
+            raise AssertionError("not called")
+
+    assert Unnamed().feed("1d") is None, "a provider names no feed by default"
+
+
 def test_a_daily_request_sends_sip():
     captured = []
     _clocked(captured).fetch_bars("SPY", "1d", START, END)

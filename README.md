@@ -382,11 +382,15 @@ The hosted product at nakag.ai is built on top of this core.
   a required `feed` field.
 - Every cached bar file records its feed, and `BarCache.feed()` reads it from
   the parquet metadata without loading rows. A file written before this release
-  reads as `iex` (`LEGACY_FEED`). A non-empty frame on another feed replaces the
-  file and lists it in `cache.rebased`, the way a split does, so the
-  `nakagai.data.sync` writers refill it whole from its first cached bar; an
-  empty frame never replaces. Derived weekly bars carry their daily file's feed
-  and re-derive whole when it changes.
+  reads as `iex` (`LEGACY_FEED`). `DataProvider.feed(timeframe)` names the feed
+  a provider serves (`None` by default). When it differs from a cached file's,
+  the `nakagai.data.sync` writers fetch the file whole, from its own first bar,
+  in one request, and only that frame replaces it; a request that fails or
+  returns nothing leaves the old file untouched. `BarCache.upsert` replaces on
+  a feed change only with a frame reaching back to the file's first bar; a
+  shorter one writes nothing and lists the pair in `cache.rebased` for a whole
+  refill. Derived weekly bars carry their daily file's feed and re-derive whole
+  when it changes.
 - New screen fact `avg_volume_20d`: average daily volume over 20 completed
   sessions. `session_volume` is now labeled as IEX session volume (one
   exchange, partial).

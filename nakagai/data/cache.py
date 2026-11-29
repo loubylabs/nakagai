@@ -108,8 +108,8 @@ class BarCache:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         # (symbol, timeframe) pairs whose file upsert replaced because the
-        # price basis moved or the feed changed, and that no caller has
-        # refilled yet. The writers
+        # price basis moved or the feed changed, or kept whole because a feed
+        # change arrived as a tail, and that no caller has refilled yet. The writers
         # in nakagai/data/sync.py refill and discard in the same call; a
         # caller with its own provider loop drains this itself.
         self.rebased: set[tuple[str, str]] = set()
@@ -138,14 +138,18 @@ class BarCache:
         never mixed. The pair is added to `self.rebased` and one warning is
         logged; the return value is unchanged.
 
-        A changed feed replaces the same way. The file records the feed of its
-        bars (`df.attrs["feed"]`, kept in the parquet metadata; a file without
-        one is LEGACY_FEED). A non-empty incoming frame naming another feed
-        becomes the file alone, never mixed, and the pair joins `self.rebased`
-        so the writers refill it as after a split. An empty frame never
-        replaces, whatever its feed: a symbol the new feed has no bars for keeps
-        its history and its old marker. A frame naming no feed merges and keeps
-        the stored marker.
+        A changed feed replaces too, but only with a WHOLE frame. The file
+        records the feed of its bars (`df.attrs["feed"]`, kept in the parquet
+        metadata; a file without one is LEGACY_FEED). A frame naming another
+        feed that reaches back to the file's first bar becomes the file alone,
+        and the pair joins `self.rebased`. A shorter one (a writer resuming
+        from the last bar) writes nothing: the file stays whole on its old
+        feed, the pair joins `self.rebased` so its owner refills it, and the
+        return is 0. The sync writers fetch a feed change whole up front
+        (nakagai/data/sync.py), so this rule only ever catches other writers.
+        An empty frame never replaces, whatever its feed: a symbol the new
+        feed has no bars for keeps its history and its old marker. A frame
+        naming no feed merges and keeps the stored marker.
         """
         incoming = df.attrs.get("feed")
         if "interpolated" in df.columns:
@@ -158,6 +162,15 @@ class BarCache:
             stored = existing.attrs.get("feed", LEGACY_FEED) if exists else None
             if (incoming is not None and stored is not None
                     and incoming != stored and not df.empty):
+                if not existing.empty and (_period_keys(timeframe, df.index)[0]
+                                           > _period_keys(timeframe, existing.index)[0]):
+                    log.warning(
+                        "%s %s: feed changed from %s to %s, but the incoming "
+                        "frame starts after the cached history; keeping the "
+                        "cached bars until a whole refill",
+                        symbol, timeframe, stored, incoming)
+                    self.rebased.add((symbol, timeframe))
+                    return 0
                 log.warning(
                     "%s %s: feed changed from %s to %s; "
                     "replacing the cached bars with the incoming frame",

@@ -108,6 +108,9 @@ class AlpacaProvider(DataProvider):
         self.max_symbols_per_request = max(1, int(max_symbols_per_request))
         self._clock = clock
 
+    def feed(self, timeframe: str) -> str:
+        return FEEDS[timeframe]
+
     def _window(self, timeframe: str, end) -> pd.Timestamp:
         """The request end: SIP timeframes never reach inside the delay."""
         end = _utc(end)
