@@ -371,6 +371,19 @@ The hosted product at nakag.ai is built on top of this core.
 
 ## Release notes
 
+### 0.22.0 (2026-11-29)
+
+- Daily bars come from Alpaca's consolidated SIP feed; intraday bars stay on
+  IEX. `nakagai.data.alpaca.FEEDS` is the one table, and a daily request's end
+  is clamped 16 minutes back (`SIP_DELAY`), the free plan's SIP delay.
+- Every fetched frame and every cached bar file records its feed. A file
+  written before this release reads as `iex`; a fetch on another feed replaces
+  the file and refills it whole, the way a split does, and derived weekly bars
+  re-derive from the new daily file.
+- New screen fact `avg_volume_20d`: average daily volume over 20 completed
+  sessions. `session_volume` is now labeled as IEX session volume (one
+  exchange, partial).
+
 ### 0.21.0 (2026-11-24)
 
 - New series term `ago`: its `of` series `n` bars back (`n` in [1, 500],

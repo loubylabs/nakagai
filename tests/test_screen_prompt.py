@@ -14,6 +14,7 @@ EXPECTED_FACTS = (
     "change_pct",
     "gap_pct",
     "session_volume",
+    "avg_volume_20d",
     "shelf_filings_365d",
     "offering_filings_365d",
     "atm_offerings_365d",
@@ -36,6 +37,13 @@ def test_discovery_fact_names_and_label_keys_are_exact():
     assert tuple(FACT_LABELS) == EXPECTED_FACTS
 
 
+def test_volume_labels_say_what_they_measure():
+    assert FACT_LABELS["avg_volume_20d"] == (
+        "average daily volume, 20 completed sessions")
+    assert FACT_LABELS["session_volume"] == (
+        "IEX session volume (one exchange, partial)")
+
+
 def test_capability_fact_groups_partition_the_exact_vocabulary():
     grouped = [
         fact
@@ -55,6 +63,7 @@ def test_screen_capabilities_publish_the_full_market_contract():
         ],
         "market_activity": [
             "price", "change_pct", "gap_pct", "session_volume",
+            "avg_volume_20d",
         ],
         "dilution": [
             "shelf_filings_365d", "offering_filings_365d",
