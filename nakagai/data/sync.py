@@ -19,13 +19,19 @@ its feed, and the provider names the feed it serves (`DataProvider.feed`). When
 they differ, the file is fetched WHOLE in one request, from the earlier of
 `start` and its own first bar, and that one frame replaces it. A request that
 raises or comes back empty leaves the old file whole on its old feed, and the
-next sync tries again; nothing is ever cut to a tail first.
+next sync tries again; nothing is ever cut to a tail first. So does a frame
+that starts after the file's first bar (the new feed's history is shorter),
+which upsert refuses. A pair leaves `cache.rebased` only once its file records
+the provider's feed: a file the sync could not migrate stays listed as still
+owed a refill, never reads as settled.
 
 Not every timeframe is fetched. derive_incremental materializes the derived
 ones (nakagai/data/resample.py) from bars the cache already holds, for no
 provider requests at all; it belongs here because a sync cycle owes it right
 after the source timeframe lands.
 """
+
+import logging
 
 import pandas as pd
 
@@ -34,6 +40,8 @@ from nakagai.data.alpaca import AlpacaBarBatchResult, frame_from_rows
 from nakagai.data.cache import LEGACY_FEED, BarCache
 from nakagai.data.resample import DERIVED, resample_bars
 from nakagai.data.schema import WEEK_ALIGNED
+
+log = logging.getLogger(__name__)
 
 
 def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
@@ -57,8 +65,9 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
     is re-fetched in the same call, unless the first fetch already covered it.
     Returns the rows upserted by the last write."""
     span = cache.coverage(symbol, timeframe)
+    changed = span is not None and _feed_changed(cache, provider, symbol, timeframe)
     fetch_start = start
-    if span is not None and _feed_changed(cache, provider, symbol, timeframe):
+    if changed:
         fetch_start = min(start, span[0])
     elif not full and span is not None and start >= span[0]:
         fetch_start = span[1]
@@ -71,7 +80,8 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
             written = cache.upsert(
                 symbol, timeframe,
                 provider.fetch_bars(symbol, timeframe, refill_start, end))
-        cache.rebased.discard(pair)
+    if changed or pair in cache.rebased:
+        _settle(cache, provider, symbol, timeframe)
     return written
 
 
@@ -79,6 +89,29 @@ def _feed_changed(cache: BarCache, provider, symbol: str, timeframe: str) -> boo
     """True when the provider names a feed and the cached file records another."""
     serves = provider.feed(timeframe)
     return serves is not None and serves != cache.feed(symbol, timeframe)
+
+
+def _settle(cache: BarCache, provider, symbol: str, timeframe: str) -> None:
+    """End a sync's work on a pair: it leaves cache.rebased only when its file
+    records the provider's feed (or the provider names none, or no file).
+
+    A file still on another feed stays listed. Upsert has already warned when
+    it refused the frame; an empty fetch reaches here unlisted, so it is
+    listed and warned about here."""
+    pair = (symbol, timeframe)
+    serves = provider.feed(timeframe)
+    holds = cache.feed(symbol, timeframe)
+    if serves is None or holds is None or holds == serves:
+        cache.rebased.discard(pair)
+        return
+    if pair not in cache.rebased:
+        span = cache.coverage(symbol, timeframe)
+        log.warning(
+            "%s %s: the %s feed returned no bars; the file stays on %s from "
+            "%s and is still owed a refill",
+            symbol, timeframe, serves, holds,
+            span[0].isoformat() if span is not None else "nothing")
+        cache.rebased.add(pair)
 
 
 def _resume_from(timeframe: str, label: pd.Timestamp) -> pd.Timestamp:
@@ -133,6 +166,12 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     frame carries the source file's feed, so the upsert sees the derived
     file's feed differ and replaces.
 
+    The source is read outside the derived file's lock, so another writer can
+    refill it from another feed (and re-derive) before this call writes. Just
+    before each upsert the source file's feed is read again; if it no longer
+    matches the bars in hand, they are stale and nothing more is written (the
+    pair keeps any `cache.rebased` listing for the next derive).
+
     Returns the number of rows upserted by the last write.
     """
     source_tf = DERIVED.get(timeframe)
@@ -153,10 +192,14 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     if derived.empty:
         return 0
     derived.attrs["feed"] = feed
+    if cache.feed(symbol, source_tf) != feed:
+        return 0
     written = cache.upsert(symbol, timeframe, derived)
     pair = (symbol, timeframe)
     if pair in cache.rebased:
         if len(src.index) < len(whole.index):
+            if cache.feed(symbol, source_tf) != feed:
+                return written
             rederived = resample_bars(whole, timeframe, now=now)
             rederived.attrs["feed"] = feed
             written = cache.upsert(symbol, timeframe, rederived)
@@ -200,12 +243,14 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
     whole-range group from the earliest of `start` and their first cached bars:
     ceil(N / max_symbols_per_request) logical requests for N such files. Each
     request is all-or-nothing, so one that raises leaves its files whole on
-    their old feed, and files committed by earlier requests stay migrated.
+    their old feed, and files committed by earlier requests stay migrated. A
+    member the request could not migrate (no bars, or bars starting after the
+    file's first) stays in `cache.rebased`.
 
     A symbol whose upsert found the price basis moved is refilled after its
     chunk commits: the chunk's rebased symbols share one batched whole-range
     request from the earliest of `start` and their old first cached bars, then
-    leave `cache.rebased`.
+    leave `cache.rebased` once their file is on the provider's feed.
     """
     wanted = list(dict.fromkeys(s.upper() for s in symbols if s))
     if not wanted:
@@ -213,7 +258,8 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
     spans = {sym: cache.coverage(sym, timeframe) for sym in wanted}
     changed = [sym for sym in wanted if spans[sym] is not None
                and _feed_changed(cache, provider, sym, timeframe)]
-    rest = [sym for sym in wanted if sym not in changed]
+    migrating = set(changed)
+    rest = [sym for sym in wanted if sym not in migrating]
     groups = []
     if full:
         if rest:
@@ -243,6 +289,9 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
             _commit_batch(cache, timeframe, chunk, result, written)
             _refill_rebased(cache, provider, timeframe, chunk, spans,
                             start, group_start, end, written)
+            for sym in chunk:
+                if sym in migrating or (sym, timeframe) in cache.rebased:
+                    _settle(cache, provider, sym, timeframe)
     return written
 
 
@@ -253,8 +302,8 @@ def _refill_rebased(cache: BarCache, provider, timeframe: str,
     """Refill the chunk's rebased symbols over their whole range.
 
     A symbol whose whole range the chunk's own request already covered needs
-    no second request. A refill that raises leaves its symbols in
-    cache.rebased."""
+    no second request. The caller settles each symbol after (_settle); a
+    refill that raises leaves its symbols in cache.rebased."""
     rebased = [sym for sym in chunk if (sym, timeframe) in cache.rebased]
     if not rebased:
         return
@@ -265,8 +314,6 @@ def _refill_rebased(cache: BarCache, provider, timeframe: str,
         result = provider.fetch_bars_multi(
             short, timeframe, min(starts[sym] for sym in short), end)
         _commit_batch(cache, timeframe, short, result, written)
-    for sym in rebased:
-        cache.rebased.discard((sym, timeframe))
 
 
 def _commit_batch(cache: BarCache, timeframe: str, requested: list[str],

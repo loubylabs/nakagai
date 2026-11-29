@@ -218,6 +218,50 @@ def test_a_weekly_file_marked_iex_over_a_sip_daily_file_is_rederived_whole(tmp_p
     assert cache.rebased == set()
 
 
+class _RacedCache(BarCache):
+    """Runs `race` once, right after the daily file is read: another writer
+    acting between this derive's read of its source and its upsert."""
+
+    race = None
+
+    def load(self, symbol, timeframe):
+        frame = super().load(symbol, timeframe)
+        if timeframe == "1d" and self.race is not None:
+            race, self.race = self.race, None
+            race()
+        return frame
+
+
+def test_a_derive_that_read_the_old_feed_never_writes_over_the_new_one(tmp_path):
+    """This derive read the iex daily file; before it upserts, another process
+    refills the daily file from sip and re-derives the weeks from it. The iex
+    weeks in hand are stale: writing them would put old-feed weeks over a
+    new-feed file, so nothing is written."""
+    days = _weekdays("2026-06-01", "2026-06-26")
+    cache = _RacedCache(tmp_path)
+    cache.upsert("SPY", "1d", _daily(days))                     # unmarked: iex
+    derive_incremental(cache, "SPY", "1w")
+    assert cache.feed("SPY", "1w") == "iex"
+
+    sip = _daily(days, start=100.2)
+    sip.attrs["feed"] = "sip"
+
+    def elsewhere():
+        other = BarCache(tmp_path)
+        other.upsert("SPY", "1d", sip)
+        other.rebased.clear()                # the daily writer refilled and discarded
+        derive_incremental(other, "SPY", "1w")
+        assert other.feed("SPY", "1w") == "sip"
+
+    cache.race = elsewhere
+    assert derive_incremental(cache, "SPY", "1w") == 0
+
+    assert cache.feed("SPY", "1w") == "sip"
+    pd.testing.assert_frame_equal(cache.load("SPY", "1w"),
+                                  resample_bars(cache.load("SPY", "1d"), "1w"),
+                                  check_freq=False)
+
+
 def test_a_derived_file_takes_its_sources_marker(tmp_path):
     cache = BarCache(tmp_path)
     cache.upsert("SPY", "1d", _daily(_weekdays("2026-06-01", "2026-06-12")))

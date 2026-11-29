@@ -371,6 +371,18 @@ The hosted product at nakag.ai is built on top of this core.
 
 ## Release notes
 
+### 0.22.1 (2026-11-29)
+
+- A cached file the `nakagai.data.sync` writers could not move onto the
+  provider's feed stays listed in `cache.rebased` as still owed a refill: the
+  provider returned no bars, or its history starts after the file's first bar.
+  Before, the pair left `cache.rebased` and the old-feed file read as settled.
+  A pair leaves the set only once its file records the provider's feed. The
+  sync logs one warning naming both feeds and both first bars.
+- `derive_incremental` writes nothing when its source file changed feed after
+  it was read, so weeks built from the old feed never land over a file another
+  writer re-derived from the new one.
+
 ### 0.22.0 (2026-11-29)
 
 - Daily bars come from Alpaca's consolidated SIP feed; intraday bars stay on
