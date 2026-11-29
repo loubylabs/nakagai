@@ -371,6 +371,22 @@ The hosted product at nakag.ai is built on top of this core.
 
 ## Release notes
 
+### 0.22.2 (2026-11-29)
+
+- A provider's symbol mapping can cut a live ticker's history at a mapping
+  event, so the whole fetch that moves a cached file onto a new feed started
+  after the file's first bar and the file could never migrate (nor take new
+  bars). The `nakagai.data.sync` writers now ask once more for the same window
+  with symbol mapping skipped, and replace the file only when that read
+  reaches back to its first bar; otherwise nothing changes and the pair stays
+  in `cache.rebased`. At most one extra request per refused file per sync; an
+  ordinary tail, a cold fetch, or a split refill never makes it.
+- New optional provider read `DataProvider.fetch_bars_unmapped(symbol,
+  timeframe, start, end)`, returning `None` by default. `AlpacaProvider` sends
+  the same request as `fetch_bars` with `asof=-`.
+- `nakagai.data.cache.starts_after` is the one "begins after the file's first
+  bar" comparison, shared by `BarCache.upsert` and the sync writers.
+
 ### 0.22.1 (2026-11-29)
 
 - A cached file the `nakagai.data.sync` writers could not move onto the

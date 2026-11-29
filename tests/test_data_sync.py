@@ -690,6 +690,184 @@ def test_a_refused_pair_migrates_once_the_provider_reaches_back(
     assert cache.rebased == set()
 
 
+# -- the unmapped read ----------------------------------------------------------
+# A provider's symbol mapping can cut a live ticker's history at a mapping event,
+# so the whole fetch for a feed change starts after the file's first bar. The
+# sync then asks once more with mapping skipped, and uses that frame only when it
+# reaches back to the file's first bar.
+
+class MappingProvider(DataProvider):
+    """Per-symbol histories: `mapped` through the ordinary reads, `unmapped`
+    through fetch_bars_unmapped; a symbol in neither gets `history`."""
+    name = "mapping"
+
+    def __init__(self, history, served="sip", *, mapped=None, unmapped=None,
+                 max_symbols_per_request=100):
+        self.history = history
+        self.served = served
+        self.mapped = mapped or {}
+        self.unmapped = unmapped or {}
+        self.max_symbols_per_request = max_symbols_per_request
+        self.calls: list[tuple] = []
+        self.unmapped_calls: list[tuple] = []
+
+    def feed(self, timeframe):
+        return self.served
+
+    def _slice(self, table, symbol, start, end):
+        h = table.get(symbol, self.history)
+        frame = h[(h.index >= start) & (h.index <= end)].copy()
+        frame.attrs["feed"] = self.served
+        return frame
+
+    def fetch_bars(self, symbol, timeframe, start, end):
+        self.calls.append((symbol, timeframe, start, end))
+        return self._slice(self.mapped, symbol, start, end)
+
+    def fetch_bars_multi(self, symbols, timeframe, start, end):
+        self.calls.append((tuple(symbols), timeframe, start, end))
+        return AlpacaBarBatchResult(
+            tuple(symbols),
+            tuple(AlpacaBarMember(
+                s, True, _provider_rows(self._slice(self.mapped, s, start, end)))
+                for s in symbols),
+            self.served,
+        )
+
+    def fetch_bars_unmapped(self, symbol, timeframe, start, end):
+        self.unmapped_calls.append((symbol, timeframe, start, end))
+        return self._slice(self.unmapped, symbol, start, end)
+
+
+def _sync(cache, p, symbols, start, end, multi):
+    if multi:
+        return fetch_incremental_multi(cache, p, symbols, "1d", start, end)
+    return {symbols[0]: fetch_incremental(cache, p, symbols[0], "1d", start, end)}
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_a_mapped_fetch_that_starts_late_migrates_through_the_unmapped_read(
+        tmp_path, make_bars, caplog, multi):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["TEVA"])
+    p = MappingProvider(history, mapped={"TEVA": _shallow_sip(history, 5)})
+
+    with caplog.at_level("INFO", logger="nakagai.data"):
+        written = _sync(cache, p, ["TEVA"], history.index[5], history.index[-1], multi)
+
+    assert len(p.calls) == 1
+    assert p.unmapped_calls == [("TEVA", "1d", history.index[0], history.index[-1])], \
+        "exactly one extra request, over the same window"
+    _assert_sip_whole(cache, "TEVA", history)
+    assert cache.rebased == set()
+    assert written == {"TEVA": len(history)}
+    infos = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert any("TEVA" in m and "unmapped" in m for m in infos)
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_an_unmapped_read_that_also_starts_late_keeps_the_file(
+        tmp_path, make_bars, caplog, multi):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["GONE"])
+    p = MappingProvider(history, mapped={"GONE": _shallow_sip(history, 5)},
+                        unmapped={"GONE": _shallow_sip(history, 3)})
+
+    with caplog.at_level("WARNING", logger="nakagai.data"):
+        written = _sync(cache, p, ["GONE"], history.index[0], history.index[-1], multi)
+
+    assert written == {"GONE": 0}
+    assert len(p.calls) == 1 and len(p.unmapped_calls) == 1
+    _assert_iex_whole(cache, "GONE", history)
+    assert cache.rebased == {("GONE", "1d")}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_an_empty_unmapped_read_keeps_the_file(tmp_path, make_bars, multi):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["GONE"])
+    p = MappingProvider(history, mapped={"GONE": _shallow_sip(history, 5)},
+                        unmapped={"GONE": history.iloc[:0]})
+
+    _sync(cache, p, ["GONE"], history.index[0], history.index[-1], multi)
+
+    assert len(p.unmapped_calls) == 1
+    _assert_iex_whole(cache, "GONE", history)
+    assert cache.rebased == {("GONE", "1d")}
+
+
+def test_a_duck_typed_multi_provider_without_the_read_keeps_todays_behaviour(
+        tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["SPY"])
+    shallow = FeedProvider(_shallow_sip(history, 5), "sip")
+
+    class Bare:
+        max_symbols_per_request = 100
+        feed = shallow.feed
+        fetch_bars_multi = shallow.fetch_bars_multi
+
+    fetch_incremental_multi(cache, Bare(), ["SPY"], "1d",
+                            history.index[0], history.index[-1])
+
+    _assert_iex_whole(cache, "SPY", history)
+    assert cache.rebased == {("SPY", "1d")}
+
+
+def test_multi_reads_unmapped_only_for_the_refused_member(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _iex_daily(cache, make_bars, ["AAPL", "MSFT", "TEVA"])
+    p = MappingProvider(history, mapped={"TEVA": _shallow_sip(history, 5)})
+
+    written = fetch_incremental_multi(cache, p, ["AAPL", "TEVA", "MSFT"], "1d",
+                                      history.index[5], history.index[-1])
+
+    assert p.calls == [(("AAPL", "TEVA", "MSFT"), "1d", history.index[0],
+                        history.index[-1])], "the batch is never re-requested"
+    assert p.unmapped_calls == [("TEVA", "1d", history.index[0], history.index[-1])]
+    for symbol in ("AAPL", "MSFT", "TEVA"):
+        _assert_sip_whole(cache, symbol, history)
+    assert cache.rebased == set()
+    assert written == dict.fromkeys(("AAPL", "TEVA", "MSFT"), len(history))
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_warm_and_cold_syncs_never_read_unmapped(tmp_path, make_bars, multi):
+    cache = BarCache(tmp_path)
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    marked = history.copy()
+    marked.attrs["feed"] = "sip"
+    cache.upsert("WARM", "1d", marked)
+    shallow = _shallow_sip(history, 5)
+    p = MappingProvider(history, mapped={"WARM": shallow, "COLD": shallow})
+
+    for symbol in ("WARM", "COLD"):
+        _sync(cache, p, [symbol], history.index[0], history.index[-1], multi)
+
+    assert p.unmapped_calls == []
+    _assert_sip_whole(cache, "WARM", history)
+    _assert_sip_whole(cache, "COLD", shallow)
+
+
+def test_a_split_refill_never_reads_unmapped(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    marked = history.copy()
+    marked.attrs["feed"] = "sip"
+    cache.upsert("SPY", "1d", marked)
+    split = history.copy()
+    split[["open", "high", "low", "close"]] /= 2
+    p = MappingProvider(split)
+
+    fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
+
+    assert len(p.calls) == 2, "the tail, then the split refill"
+    assert p.unmapped_calls == []
+    _assert_sip_whole(cache, "SPY", split)
+
+
 def test_a_tail_written_by_another_writer_is_refilled_whole_and_atomically(
         tmp_path, make_bars):
     """A caller with its own batch loop upserts a tail on the new feed. The
