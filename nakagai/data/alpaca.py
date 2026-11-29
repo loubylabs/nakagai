@@ -64,6 +64,12 @@ def _freeze_json(value: object) -> object:
     return value
 
 
+def _utc(value) -> pd.Timestamp:
+    """A request bound as an aware timestamp; a naive one is read as UTC."""
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp
+
+
 def frame_from_rows(rows: list[Mapping[str, object]]) -> pd.DataFrame:
     """Alpaca's raw bar dicts to the canonical schema. One implementation,
     shared by the single-symbol and multi-symbol fetches."""
@@ -99,7 +105,7 @@ class AlpacaProvider(DataProvider):
 
     def _window(self, timeframe: str, end) -> pd.Timestamp:
         """The request end: SIP timeframes never reach inside the delay."""
-        end = pd.Timestamp(end)
+        end = _utc(end)
         if FEEDS[timeframe] == "sip":
             return min(end, self._clock() - SIP_DELAY)
         return end
@@ -134,7 +140,7 @@ class AlpacaProvider(DataProvider):
             raise RuntimeError(
                 "Alpaca credentials not set: export ALPACA_KEY_ID and ALPACA_SECRET_KEY "
                 "(e.g. `set -a; source .env.local; set +a`) before running this command")
-        end = self._window(timeframe, end)
+        start, end = _utc(start), self._window(timeframe, end)
         if end <= start:
             return empty_bars()
         headers = {"APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret}
@@ -185,7 +191,7 @@ class AlpacaProvider(DataProvider):
             raise RuntimeError(
                 "Alpaca credentials not set: export ALPACA_KEY_ID and ALPACA_SECRET_KEY "
                 "(e.g. `set -a; source .env.local; set +a`) before running this command")
-        end = self._window(timeframe, end)
+        start, end = _utc(start), self._window(timeframe, end)
         headers = {"APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret}
         rows: dict[str, list[Mapping[str, object]]] = {
             symbol: [] for symbol in wanted}

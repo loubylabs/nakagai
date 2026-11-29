@@ -508,6 +508,20 @@ def test_a_daily_window_inside_the_delay_makes_no_request():
     assert all(member.rows == () for member in result.members)
 
 
+def test_a_naive_daily_window_is_read_as_utc():
+    naive_start, naive_end = pd.Timestamp("2026-06-01"), NOW.tz_localize(None)
+    expected_start = START.isoformat()
+    expected_end = (NOW - timedelta(minutes=16)).isoformat()
+    captured = []
+    _clocked(captured).fetch_bars("SPY", "1d", naive_start, naive_end)
+    assert captured[0].url.params["start"] == expected_start
+    assert captured[0].url.params["end"] == expected_end
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["SPY"], "1d", naive_start, naive_end)
+    assert multi[0].url.params["start"] == expected_start
+    assert multi[0].url.params["end"] == expected_end
+
+
 @pytest.mark.parametrize("timeframe", ["15m", "1h"])
 def test_intraday_requests_send_iex_and_are_never_clamped(timeframe):
     captured = []
