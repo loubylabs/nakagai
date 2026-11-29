@@ -359,6 +359,139 @@ def test_commit_batch_marks_each_upserted_frame(make_bars):
     assert [f.attrs["feed"] for f in cache.frames] == ["sip"]
 
 
+def test_commit_batch_lands_a_marked_file(tmp_path, make_bars):
+    from nakagai.data.sync import _commit_batch
+
+    cache = BarCache(tmp_path)
+    result = AlpacaBarBatchResult(
+        ("SPY",),
+        (AlpacaBarMember("SPY", True, _provider_rows(make_bars(3))),),
+        "sip",
+    )
+    _commit_batch(cache, "1d", ["SPY"], result, {})
+    assert cache.load("SPY", "1d").attrs["feed"] == "sip"
+    assert cache.feed("SPY", "1d") == "sip"
+
+
+# -- a feed change --------------------------------------------------------------
+# A daily file written from IEX meets a SIP fetch. upsert replaces it and lists
+# it in cache.rebased, so the split refill restores the whole range on the new
+# feed in the same call.
+
+DAILY_START = "2026-06-01 04:00"            # New York midnight, the cache's 1d key
+
+
+class FeedProvider(DataProvider):
+    """Serves slices of one fixed history, every frame marked with `feed`."""
+    name = "feed"
+
+    def __init__(self, history, feed, *, max_symbols_per_request=100):
+        self.history = history
+        self.feed = feed
+        self.calls: list[tuple] = []
+        self.fail_after: int | None = None
+        self.max_symbols_per_request = max_symbols_per_request
+
+    def _slice(self, start, end):
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise httpx.ReadTimeout("vendor timed out")
+        h = self.history
+        return h[(h.index >= start) & (h.index <= end)].copy()
+
+    def fetch_bars(self, symbol, timeframe, start, end):
+        self.calls.append((symbol, timeframe, start, end))
+        frame = self._slice(start, end)
+        frame.attrs["feed"] = self.feed
+        return frame
+
+    def fetch_bars_multi(self, symbols, timeframe, start, end):
+        self.calls.append((tuple(symbols), timeframe, start, end))
+        frame = self._slice(start, end)
+        return AlpacaBarBatchResult(
+            tuple(symbols),
+            tuple(AlpacaBarMember(s, True, _provider_rows(frame)) for s in symbols),
+            self.feed,
+        )
+
+
+def test_fetch_incremental_refills_whole_after_a_feed_change(tmp_path, make_bars):
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", history)                          # unmarked: iex
+    first = history.index[0]
+    start = history.index[5]                                    # later than the file
+
+    p = FeedProvider(history, "sip")
+    fetch_incremental(cache, p, "SPY", "1d", start, history.index[-1])
+
+    assert p.calls[0][2] == history.index[-1], "the warm call resumed at the last bar"
+    assert p.calls[1][2] == first, "the refill starts at the old first bar"
+    loaded = cache.load("SPY", "1d")
+    pd.testing.assert_frame_equal(loaded, history, check_freq=False)
+    assert cache.feed("SPY", "1d") == "sip"
+    assert cache.rebased == set()
+
+
+def test_multi_refills_whole_after_a_feed_change(tmp_path, make_bars):
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    cache = BarCache(tmp_path)
+    for symbol in ("AAPL", "MSFT"):
+        cache.upsert(symbol, "1d", history)                     # unmarked: iex
+
+    p = FeedProvider(history, "sip")
+    fetch_incremental_multi(cache, p, ["AAPL", "MSFT"], "1d",
+                            history.index[0], history.index[-1])
+
+    assert p.calls[1] == (("AAPL", "MSFT"), "1d", history.index[0],
+                          history.index[-1])
+    for symbol in ("AAPL", "MSFT"):
+        pd.testing.assert_frame_equal(cache.load(symbol, "1d"), history,
+                                      check_freq=False)
+        assert cache.feed(symbol, "1d") == "sip"
+    assert cache.rebased == set()
+
+
+def test_a_symbol_the_new_feed_has_nothing_for_keeps_its_file(tmp_path, make_bars):
+    """Delisted or renamed: the new feed returns no bars. The stored file and
+    its iex marker stay, so the refill check still lists it as stale."""
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    cache = BarCache(tmp_path)
+    cache.upsert("GONE", "1d", history)
+
+    p = FeedProvider(history.iloc[:0], "sip")
+    fetch_incremental(cache, p, "GONE", "1d", history.index[0], history.index[-1])
+    fetch_incremental_multi(cache, p, ["GONE"], "1d",
+                            history.index[0], history.index[-1])
+
+    pd.testing.assert_frame_equal(cache.load("GONE", "1d"), history, check_freq=False)
+    assert cache.feed("GONE", "1d") == "iex"
+    assert cache.rebased == set()
+
+
+def test_a_failed_feed_refill_leaves_a_short_file_the_next_sync_backfills(
+        tmp_path, make_bars):
+    """The warm call replaced the file with its tail, then the refill failed.
+    The pair stays rebased and the error propagates. The short file is already
+    on the new feed, so only its history before the next call's `start` comes
+    back: a refill that fails is re-run, never trusted."""
+    history = make_bars(20, timeframe="1d", start=DAILY_START)
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", history)
+
+    p = FeedProvider(history, "sip")
+    p.fail_after = 1                        # the tail fetch succeeds, the refill fails
+    with pytest.raises(httpx.ReadTimeout):
+        fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
+    assert cache.rebased == {("SPY", "1d")}
+    assert len(cache.load("SPY", "1d")) == 1
+    assert cache.feed("SPY", "1d") == "sip"
+
+    p.fail_after = None
+    fetch_incremental(cache, p, "SPY", "1d", history.index[0], history.index[-1])
+    pd.testing.assert_frame_equal(cache.load("SPY", "1d"), history, check_freq=False)
+    assert cache.rebased == set()
+
+
 def test_multi_raises_when_provider_omits_a_requested_member(tmp_path):
     """Omission is an operational failure, not the successful zero-row answer
     represented by a present member with an explicit empty row sequence."""

@@ -273,6 +273,114 @@ def test_weekly_overlap_is_compared_by_week_not_label(tmp_path):
     assert split.rebased == {("SPY", "1w")}
 
 
+# -- the feed marker ------------------------------------------------------------
+# Every file records the feed its bars came from (parquet attrs metadata). A file
+# written before the marker existed came from IEX. A frame on another feed
+# replaces the file and lists the pair in `rebased`, the same event as a split.
+
+
+def _fed(frame: pd.DataFrame, feed: str) -> pd.DataFrame:
+    frame = frame.copy()
+    frame.attrs["feed"] = feed
+    return frame
+
+
+def _days(make_bars, n: int) -> pd.DataFrame:
+    """n daily bars keyed at New York midnight, the cache's own 1d key."""
+    return make_bars(n, timeframe="1d", start="2026-06-01 04:00")
+
+
+def test_an_unmarked_file_meeting_a_sip_frame_is_replaced_and_rebased(
+        tmp_path, make_bars, caplog):
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", _days(make_bars, 10))
+    sip = _fed(_days(make_bars, 10).iloc[7:], "sip")            # same opens
+
+    with caplog.at_level("WARNING", logger="nakagai.data.cache"):
+        cache.upsert("SPY", "1d", sip)
+
+    loaded = cache.load("SPY", "1d")
+    pd.testing.assert_frame_equal(loaded, sip, check_freq=False)
+    assert loaded.attrs == {"feed": "sip"}
+    assert cache.feed("SPY", "1d") == "sip"
+    assert cache.rebased == {("SPY", "1d")}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert all(word in warnings[0] for word in ("SPY", "1d", "iex", "sip"))
+
+
+def test_a_sip_file_meeting_a_sip_frame_merges(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _days(make_bars, 10)
+    cache.upsert("SPY", "1d", _fed(history.iloc[:6], "sip"))
+    cache.upsert("SPY", "1d", _fed(history.iloc[5:], "sip"))
+
+    loaded = cache.load("SPY", "1d")
+    pd.testing.assert_frame_equal(loaded, history, check_freq=False)
+    assert loaded.attrs == {"feed": "sip"}
+    assert cache.rebased == set()
+
+
+def test_a_frame_with_no_feed_keeps_the_stored_marker(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    history = _days(make_bars, 10)
+    cache.upsert("SPY", "1d", _fed(history.iloc[:6], "sip"))
+    cache.upsert("SPY", "1d", history.iloc[5:])                 # no attrs
+
+    pd.testing.assert_frame_equal(cache.load("SPY", "1d"), history, check_freq=False)
+    assert cache.feed("SPY", "1d") == "sip"
+    assert cache.rebased == set()
+
+
+def test_the_marker_survives_a_parquet_round_trip(tmp_path, make_bars):
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", _fed(make_bars(5, timeframe="1d"), "sip"))
+    fresh = BarCache(tmp_path)
+    assert fresh.load("SPY", "1d").attrs["feed"] == "sip"
+    assert fresh.feed("SPY", "1d") == "sip"
+
+
+def test_an_unmarked_file_reads_as_iex(tmp_path, make_bars):
+    from nakagai.data.cache import LEGACY_FEED
+    cache = BarCache(tmp_path)
+    make_bars(5, timeframe="1d").to_parquet(cache.path("SPY", "1d"))
+    assert LEGACY_FEED == "iex"
+    assert cache.feed("SPY", "1d") == "iex"
+
+
+def test_feed_is_none_without_a_file(tmp_path):
+    assert BarCache(tmp_path).feed("NOPE", "1d") is None
+
+
+def test_feed_reads_the_schema_not_the_rows(tmp_path, make_bars, monkeypatch):
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", _fed(make_bars(5, timeframe="1d"), "sip"))
+
+    def no_rows(*args, **kwargs):
+        raise AssertionError("feed() must not load rows")
+
+    monkeypatch.setattr(pd, "read_parquet", no_rows)
+    assert cache.feed("SPY", "1d") == "sip"
+
+
+@pytest.mark.parametrize("feed", ["sip", "iex", None])
+def test_an_empty_frame_with_another_feed_never_replaces(tmp_path, make_bars, feed):
+    """A symbol the new feed has no bars for (delisted, renamed) must keep its
+    stored history and marker, so the refill check can still see it as stale."""
+    cache = BarCache(tmp_path)
+    stored = _days(make_bars, 10)
+    cache.upsert("SPY", "1d", stored)                           # unmarked: iex
+    empty = stored.iloc[:0]
+    if feed is not None:
+        empty = _fed(empty, feed)
+
+    assert cache.upsert("SPY", "1d", empty) == 0
+
+    pd.testing.assert_frame_equal(cache.load("SPY", "1d"), stored, check_freq=False)
+    assert cache.feed("SPY", "1d") == "iex"
+    assert cache.rebased == set()
+
+
 def test_coverage_reports_cached_span(tmp_path, make_bars):
     cache = BarCache(tmp_path)
     df = make_bars(10)

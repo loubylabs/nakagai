@@ -11,8 +11,11 @@ cached bar, and BarCache.upsert compares that overlap bar's open with the
 cached copy: a move outside BASIS_BAND replaces the file with the incoming
 frame and lists the pair in `cache.rebased`. The writers here then refill the
 whole range in the same call and discard the pair, so they end with one
-consistent file on the new basis. A refill that raises leaves the pair in
-`cache.rebased` and propagates like any provider error.
+consistent file on the new basis. A frame from another feed than the cached
+file's (each file records its feed) replaces and refills the same way. A refill
+that raises leaves the pair in `cache.rebased` and propagates like any provider
+error; the file is then short, already on the new basis or feed, until a later
+call backfills it.
 
 Not every timeframe is fetched. derive_incremental materializes the derived
 ones (nakagai/data/resample.py) from bars the cache already holds, for no
@@ -24,7 +27,7 @@ import pandas as pd
 
 from nakagai.data.base import DataProvider
 from nakagai.data.alpaca import AlpacaBarBatchResult, frame_from_rows
-from nakagai.data.cache import BarCache
+from nakagai.data.cache import LEGACY_FEED, BarCache
 from nakagai.data.resample import DERIVED, resample_bars
 from nakagai.data.schema import WEEK_ALIGNED
 
@@ -41,7 +44,8 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
     earlier than the cache's first bar forces a full-range fetch, so widening
     the configured start still backfills the missing history.
 
-    When the upsert finds the price basis moved (see the module docstring),
+    When the upsert finds the price basis moved or the feed changed (see the
+    module docstring),
     the whole range, from the earlier of `start` and the old first cached bar,
     is re-fetched in the same call, unless the first fetch already covered it.
     Returns the rows upserted by the last write."""
@@ -110,7 +114,9 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     A source re-adjusted onto a new price basis shows up as a re-derived
     boundary bucket whose open moved; upsert then replaces the derived file
     with the trailing window, and the whole source is re-derived in the same
-    call.
+    call. A source refilled from another feed does the same: every derived
+    frame carries the source file's feed, so the upsert sees the derived
+    file's feed differ and replaces.
 
     Returns the number of rows upserted by the last write.
     """
@@ -121,6 +127,9 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     whole = src = cache.load(symbol, source_tf)
     if not len(src.index):
         return 0
+    # From the frame just loaded, not cache.feed(): a second read could see a
+    # file another writer replaced in between and mark these rows wrongly.
+    feed = whole.attrs.get("feed", LEGACY_FEED)
     if not full:
         span = cache.coverage(symbol, timeframe)
         if span is not None and src.index[0] >= span[0]:
@@ -128,12 +137,14 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     derived = resample_bars(src, timeframe, now=now)
     if derived.empty:
         return 0
+    derived.attrs["feed"] = feed
     written = cache.upsert(symbol, timeframe, derived)
     pair = (symbol, timeframe)
     if pair in cache.rebased:
         if len(src.index) < len(whole.index):
-            written = cache.upsert(
-                symbol, timeframe, resample_bars(whole, timeframe, now=now))
+            rederived = resample_bars(whole, timeframe, now=now)
+            rederived.attrs["feed"] = feed
+            written = cache.upsert(symbol, timeframe, rederived)
         cache.rebased.discard(pair)
     return written
 
@@ -169,8 +180,8 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
     deliberately not typed as DataProvider, whose contract is the single-symbol
     fetch_bars alone.
 
-    A symbol whose upsert found the price basis moved (see the module
-    docstring) is refilled after its chunk commits: the chunk's rebased
+    A symbol whose upsert found the price basis moved or the feed changed (see
+    the module docstring) is refilled after its chunk commits: the chunk's rebased
     symbols share one batched whole-range request from the earliest of
     `start` and their old first cached bars, then leave `cache.rebased`.
     """

@@ -1,11 +1,13 @@
 """Local parquet cache. Backtests read ONLY from here, offline and reproducible."""
 
+import json
 import logging
 import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 # empty_bars is re-exported here because this module has always been its import
 # site; it now lives in schema.py, beside BAR_COLUMNS, so the providers can share
@@ -15,9 +17,16 @@ from nakagai.data.schema import (
 )
 from nakagai.filelock import file_lock
 
-__all__ = ["BASIS_BAND", "BarCache", "MemoryBars", "empty_bars"]
+__all__ = ["BASIS_BAND", "LEGACY_FEED", "BarCache", "MemoryBars", "empty_bars"]
 
 log = logging.getLogger(__name__)
+
+# The feed a file with no marker came from. Every file written before files
+# recorded their feed was fetched from IEX, so this is exact, not a guess.
+LEGACY_FEED = "iex"
+
+# Where pandas keeps DataFrame.attrs in the parquet schema metadata.
+_ATTRS_KEY = b"PANDAS_ATTRS"
 
 # How far an overlap bar's open may move before the cached history is judged
 # to be on another price basis. A bar's open does not change while the bar
@@ -99,7 +108,8 @@ class BarCache:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         # (symbol, timeframe) pairs whose file upsert replaced because the
-        # price basis moved, and that no caller has refilled yet. The writers
+        # price basis moved or the feed changed, and that no caller has
+        # refilled yet. The writers
         # in nakagai/data/sync.py refill and discard in the same call; a
         # caller with its own provider loop drains this itself.
         self.rebased: set[tuple[str, str]] = set()
@@ -127,19 +137,41 @@ class BarCache:
         outside BASIS_BAND, the incoming frame alone becomes the file: short,
         never mixed. The pair is added to `self.rebased` and one warning is
         logged; the return value is unchanged.
+
+        A changed feed replaces the same way. The file records the feed of its
+        bars (`df.attrs["feed"]`, kept in the parquet metadata; a file without
+        one is LEGACY_FEED). A non-empty incoming frame naming another feed
+        becomes the file alone, never mixed, and the pair joins `self.rebased`
+        so the writers refill it as after a split. An empty frame never
+        replaces, whatever its feed: a symbol the new feed has no bars for keeps
+        its history and its old marker. A frame naming no feed merges and keeps
+        the stored marker.
         """
+        incoming = df.attrs.get("feed")
         if "interpolated" in df.columns:
             df = df[df["interpolated"] != True]  # noqa: E712 (spec: fake gap-fill bars never enter the cache)
         df = _canonical_cache_frame(timeframe, validate_bars(df))
         path = self.path(symbol, timeframe)
         with file_lock(path):
+            exists = path.exists()
             existing = _canonical_cache_frame(timeframe, self.load(symbol, timeframe))
-            ratio = _moved_basis(timeframe, existing, df)
-            if ratio is not None:
+            stored = existing.attrs.get("feed", LEGACY_FEED) if exists else None
+            if (incoming is not None and stored is not None
+                    and incoming != stored and not df.empty):
                 log.warning(
-                    "%s %s: price basis moved (overlap open ratio %.4g); "
+                    "%s %s: feed changed from %s to %s; "
                     "replacing the cached bars with the incoming frame",
-                    symbol, timeframe, ratio)
+                    symbol, timeframe, stored, incoming)
+                replaced = True
+            else:
+                ratio = _moved_basis(timeframe, existing, df)
+                replaced = ratio is not None
+                if replaced:
+                    log.warning(
+                        "%s %s: price basis moved (overlap open ratio %.4g); "
+                        "replacing the cached bars with the incoming frame",
+                        symbol, timeframe, ratio)
+            if replaced:
                 self.rebased.add((symbol, timeframe))
                 merged = df
             else:
@@ -147,6 +179,11 @@ class BarCache:
             merged = merged[
                 ~_period_keys(timeframe, merged.index).duplicated(keep="last")
             ].sort_index()
+            # Set explicitly: pd.concat drops attrs that differ between frames.
+            # A merge keeps the stored marker (an empty frame on another feed
+            # merges nothing); a replace or a new file takes the incoming one.
+            feed = (incoming if replaced or stored is None else stored) or stored
+            merged.attrs = {"feed": feed} if feed is not None else {}
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             try:
                 merged.to_parquet(tmp)
@@ -154,6 +191,19 @@ class BarCache:
             finally:
                 tmp.unlink(missing_ok=True)
         return len(df)
+
+    def feed(self, symbol: str, timeframe: str) -> str | None:
+        """The feed the cached pair's bars came from, or None with no file.
+
+        Reads the parquet schema metadata only, never the rows, so a walk over
+        every cached file stays cheap. A file with no marker is LEGACY_FEED."""
+        p = self.path(symbol, timeframe)
+        if not p.exists():
+            return None
+        raw = (pq.read_schema(p).metadata or {}).get(_ATTRS_KEY)
+        if raw is None:
+            return LEGACY_FEED
+        return json.loads(raw).get("feed", LEGACY_FEED)
 
     def coverage(self, symbol: str, timeframe: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
         """(first_ts, last_ts) of the cached bars, or None if nothing is cached."""
