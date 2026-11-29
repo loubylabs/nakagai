@@ -1,6 +1,7 @@
 import inspect
 import json
 from dataclasses import FrozenInstanceError
+from datetime import timedelta
 
 import httpx
 import pandas as pd
@@ -8,11 +9,14 @@ import pytest
 
 import nakagai.data.alpaca as alpaca_module
 from nakagai.data.alpaca import (
+    FEEDS,
+    SIP_DELAY,
     AlpacaBarBatchResult,
     AlpacaBarMember,
     AlpacaProvider,
     frame_from_rows,
 )
+from nakagai.data.schema import BAR_COLUMNS
 
 START = pd.Timestamp("2026-06-01", tz="UTC")
 END = pd.Timestamp("2026-06-02", tz="UTC")
@@ -50,7 +54,7 @@ def test_fetch_paginates_and_normalizes():
 
 
 def test_public_row_converter_normalizes_provider_rows():
-    frame = frame_from_rows(PAGE1["bars"])
+    frame = frame_from_rows(PAGE1["bars"], feed="iex")
     assert list(frame.columns) == ["open", "high", "low", "close", "volume"]
     assert frame.index.tolist() == [
         pd.Timestamp("2026-06-01 13:30", tz="UTC"),
@@ -230,7 +234,7 @@ def test_batch_results_deep_copy_and_freeze_direct_construction():
     rows = [row]
     members = [AlpacaBarMember("SPY", True, rows)]
 
-    result = AlpacaBarBatchResult(requested, members)
+    result = AlpacaBarBatchResult(requested, members, "iex")
 
     requested.append("QQQ")
     members.clear()
@@ -424,7 +428,7 @@ def test_fetch_bars_multi_with_no_symbols_makes_no_request():
     assert p.fetch_bars_multi([], "15m",
                               pd.Timestamp("2026-06-01", tz="UTC"),
                               pd.Timestamp("2026-06-02", tz="UTC")) == (
-        AlpacaBarBatchResult((), ()))
+        AlpacaBarBatchResult((), (), "iex"))
     assert captured == []
 
 
@@ -446,3 +450,119 @@ def test_fetch_bars_multi_has_only_the_hard_cut_result_contract():
     source = inspect.getsource(AlpacaProvider.fetch_bars_multi)
     assert "range(" not in source
     assert "dict[str, pd.DataFrame]" not in source
+
+
+# -- feeds: daily bars from SIP, intraday from IEX -----------------------------
+
+NOW = pd.Timestamp("2026-06-02 15:00", tz="UTC")
+
+
+def _clocked(captured):
+    return AlpacaProvider(key_id="k", secret="s", client=_mock_client(captured),
+                          sleep=lambda _: None, clock=lambda: NOW)
+
+
+def _clocked_multi(captured):
+    return AlpacaProvider(key_id="k", secret="s", client=_multi_client(captured),
+                          sleep=lambda _: None, clock=lambda: NOW)
+
+
+def test_feeds_is_the_one_read_only_table():
+    assert dict(FEEDS) == {"15m": "iex", "1h": "iex", "1d": "sip"}
+    with pytest.raises(TypeError):
+        FEEDS["1d"] = "iex"
+    assert SIP_DELAY == timedelta(minutes=16)
+
+
+def test_the_provider_names_its_feed_per_timeframe():
+    from nakagai.data.base import DataProvider
+
+    provider = AlpacaProvider(key_id="k", secret="s")
+    assert {tf: provider.feed(tf) for tf in FEEDS} == dict(FEEDS)
+
+    class Unnamed(DataProvider):
+        def fetch_bars(self, symbol, timeframe, start, end):
+            raise AssertionError("not called")
+
+    assert Unnamed().feed("1d") is None, "a provider names no feed by default"
+
+
+def test_a_daily_request_sends_sip():
+    captured = []
+    _clocked(captured).fetch_bars("SPY", "1d", START, END)
+    assert captured[0].url.params["feed"] == "sip"
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["AAPL"], "1d", START, END)
+    assert multi[0].url.params["feed"] == "sip"
+
+
+def test_a_daily_end_of_now_is_clamped_sixteen_minutes_back():
+    expected = (NOW - timedelta(minutes=16)).isoformat()
+    captured = []
+    _clocked(captured).fetch_bars("SPY", "1d", START, NOW)
+    assert captured[0].url.params["end"] == expected
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["SPY"], "1d", START, NOW)
+    assert multi[0].url.params["end"] == expected
+
+
+def test_a_daily_window_inside_the_delay_makes_no_request():
+    start = NOW - timedelta(minutes=5)
+    captured = []
+    frame = _clocked(captured).fetch_bars("SPY", "1d", start, NOW)
+    assert captured == []
+    assert frame.empty
+    assert list(frame.columns) == BAR_COLUMNS
+    multi = []
+    result = _clocked_multi(multi).fetch_bars_multi(["SPY", "QQQ"], "1d", start, NOW)
+    assert multi == []
+    assert result.requested == ("SPY", "QQQ")
+    assert all(member.present is False for member in result.members)
+    assert all(member.rows == () for member in result.members)
+
+
+def test_a_naive_daily_window_is_read_as_utc():
+    naive_start, naive_end = pd.Timestamp("2026-06-01"), NOW.tz_localize(None)
+    expected_start = START.isoformat()
+    expected_end = (NOW - timedelta(minutes=16)).isoformat()
+    captured = []
+    _clocked(captured).fetch_bars("SPY", "1d", naive_start, naive_end)
+    assert captured[0].url.params["start"] == expected_start
+    assert captured[0].url.params["end"] == expected_end
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["SPY"], "1d", naive_start, naive_end)
+    assert multi[0].url.params["start"] == expected_start
+    assert multi[0].url.params["end"] == expected_end
+
+
+def test_frame_from_rows_requires_and_records_the_feed():
+    assert frame_from_rows(PAGE1["bars"], feed="sip").attrs == {"feed": "sip"}
+    assert frame_from_rows([], feed="iex").attrs == {"feed": "iex"}
+    with pytest.raises(TypeError):
+        frame_from_rows(PAGE1["bars"])
+
+
+def test_fetches_mark_their_frames():
+    for timeframe, feed in (("15m", "iex"), ("1d", "sip")):
+        assert FEEDS[timeframe] == feed
+        assert _clocked([]).fetch_bars("SPY", timeframe, START, END).attrs == {"feed": feed}
+        assert _clocked_multi([]).fetch_bars_multi(
+            ["SPY"], timeframe, START, END).feed == feed
+    # the no-symbol and clamped-empty returns still name the feed
+    assert _clocked_multi([]).fetch_bars_multi([], "1d", START, END).feed == "sip"
+    inside = NOW - timedelta(minutes=5)
+    assert _clocked([]).fetch_bars("SPY", "1d", inside, NOW).attrs == {"feed": "sip"}
+    assert _clocked_multi([]).fetch_bars_multi(
+        ["SPY"], "1d", inside, NOW).feed == "sip"
+
+
+@pytest.mark.parametrize("timeframe", ["15m", "1h"])
+def test_intraday_requests_send_iex_and_are_never_clamped(timeframe):
+    captured = []
+    _clocked(captured).fetch_bars("SPY", timeframe, START, NOW)
+    assert captured[0].url.params["feed"] == "iex"
+    assert captured[0].url.params["end"] == NOW.isoformat()
+    multi = []
+    _clocked_multi(multi).fetch_bars_multi(["SPY"], timeframe, START, NOW)
+    assert multi[0].url.params["feed"] == "iex"
+    assert multi[0].url.params["end"] == NOW.isoformat()

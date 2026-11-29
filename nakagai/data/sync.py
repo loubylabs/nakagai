@@ -14,6 +14,13 @@ whole range in the same call and discard the pair, so they end with one
 consistent file on the new basis. A refill that raises leaves the pair in
 `cache.rebased` and propagates like any provider error.
 
+A feed change is decided before fetching, never after. Each cached file records
+its feed, and the provider names the feed it serves (`DataProvider.feed`). When
+they differ, the file is fetched WHOLE in one request, from the earlier of
+`start` and its own first bar, and that one frame replaces it. A request that
+raises or comes back empty leaves the old file whole on its old feed, and the
+next sync tries again; nothing is ever cut to a tail first.
+
 Not every timeframe is fetched. derive_incremental materializes the derived
 ones (nakagai/data/resample.py) from bars the cache already holds, for no
 provider requests at all; it belongs here because a sync cycle owes it right
@@ -24,7 +31,7 @@ import pandas as pd
 
 from nakagai.data.base import DataProvider
 from nakagai.data.alpaca import AlpacaBarBatchResult, frame_from_rows
-from nakagai.data.cache import BarCache
+from nakagai.data.cache import LEGACY_FEED, BarCache
 from nakagai.data.resample import DERIVED, resample_bars
 from nakagai.data.schema import WEEK_ALIGNED
 
@@ -41,13 +48,19 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
     earlier than the cache's first bar forces a full-range fetch, so widening
     the configured start still backfills the missing history.
 
+    A cached file on another feed than the provider's is fetched whole instead,
+    from the earlier of `start` and its first bar, `full` or not (see the
+    module docstring).
+
     When the upsert finds the price basis moved (see the module docstring),
     the whole range, from the earlier of `start` and the old first cached bar,
     is re-fetched in the same call, unless the first fetch already covered it.
     Returns the rows upserted by the last write."""
     span = cache.coverage(symbol, timeframe)
     fetch_start = start
-    if not full and span is not None and start >= span[0]:
+    if span is not None and _feed_changed(cache, provider, symbol, timeframe):
+        fetch_start = min(start, span[0])
+    elif not full and span is not None and start >= span[0]:
         fetch_start = span[1]
     written = cache.upsert(
         symbol, timeframe, provider.fetch_bars(symbol, timeframe, fetch_start, end))
@@ -60,6 +73,12 @@ def fetch_incremental(cache: BarCache, provider: DataProvider, symbol: str,
                 provider.fetch_bars(symbol, timeframe, refill_start, end))
         cache.rebased.discard(pair)
     return written
+
+
+def _feed_changed(cache: BarCache, provider, symbol: str, timeframe: str) -> bool:
+    """True when the provider names a feed and the cached file records another."""
+    serves = provider.feed(timeframe)
+    return serves is not None and serves != cache.feed(symbol, timeframe)
 
 
 def _resume_from(timeframe: str, label: pd.Timestamp) -> pd.Timestamp:
@@ -110,7 +129,9 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     A source re-adjusted onto a new price basis shows up as a re-derived
     boundary bucket whose open moved; upsert then replaces the derived file
     with the trailing window, and the whole source is re-derived in the same
-    call.
+    call. A source refilled from another feed does the same: every derived
+    frame carries the source file's feed, so the upsert sees the derived
+    file's feed differ and replaces.
 
     Returns the number of rows upserted by the last write.
     """
@@ -121,6 +142,9 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     whole = src = cache.load(symbol, source_tf)
     if not len(src.index):
         return 0
+    # From the frame just loaded, not cache.feed(): a second read could see a
+    # file another writer replaced in between and mark these rows wrongly.
+    feed = whole.attrs.get("feed", LEGACY_FEED)
     if not full:
         span = cache.coverage(symbol, timeframe)
         if span is not None and src.index[0] >= span[0]:
@@ -128,12 +152,14 @@ def derive_incremental(cache: BarCache, symbol: str, timeframe: str = "4h",
     derived = resample_bars(src, timeframe, now=now)
     if derived.empty:
         return 0
+    derived.attrs["feed"] = feed
     written = cache.upsert(symbol, timeframe, derived)
     pair = (symbol, timeframe)
     if pair in cache.rebased:
         if len(src.index) < len(whole.index):
-            written = cache.upsert(
-                symbol, timeframe, resample_bars(whole, timeframe, now=now))
+            rederived = resample_bars(whole, timeframe, now=now)
+            rederived.attrs["feed"] = feed
+            written = cache.upsert(symbol, timeframe, rederived)
         cache.rebased.discard(pair)
     return written
 
@@ -165,35 +191,48 @@ def fetch_incremental_multi(cache: BarCache, provider, symbols: list[str],
     within the warm group is bounded by how stale its laggard is, which is one
     cycle in steady state, and more groups means more requests.
 
-    `provider` must expose fetch_bars_multi (AlpacaProvider does); this is
-    deliberately not typed as DataProvider, whose contract is the single-symbol
-    fetch_bars alone.
+    `provider` must expose fetch_bars_multi and feed (AlpacaProvider does);
+    this is deliberately not typed as DataProvider, whose contract is the
+    single-symbol fetch_bars.
 
-    A symbol whose upsert found the price basis moved (see the module
-    docstring) is refilled after its chunk commits: the chunk's rebased
-    symbols share one batched whole-range request from the earliest of
-    `start` and their old first cached bars, then leave `cache.rebased`.
+    Cached files on another feed than the provider's (see the module
+    docstring) leave both partitions, `full` or not, and share their own
+    whole-range group from the earliest of `start` and their first cached bars:
+    ceil(N / max_symbols_per_request) logical requests for N such files. Each
+    request is all-or-nothing, so one that raises leaves its files whole on
+    their old feed, and files committed by earlier requests stay migrated.
+
+    A symbol whose upsert found the price basis moved is refilled after its
+    chunk commits: the chunk's rebased symbols share one batched whole-range
+    request from the earliest of `start` and their old first cached bars, then
+    leave `cache.rebased`.
     """
     wanted = list(dict.fromkeys(s.upper() for s in symbols if s))
     if not wanted:
         return {}
     spans = {sym: cache.coverage(sym, timeframe) for sym in wanted}
+    changed = [sym for sym in wanted if spans[sym] is not None
+               and _feed_changed(cache, provider, sym, timeframe)]
+    rest = [sym for sym in wanted if sym not in changed]
+    groups = []
     if full:
-        groups = [(start, wanted)]
+        if rest:
+            groups.append((start, rest))
     else:
         warm: dict[str, pd.Timestamp] = {}
         cold: list[str] = []
-        for sym in wanted:
+        for sym in rest:
             span = spans[sym]
             if span is not None and start >= span[0]:
                 warm[sym] = span[1]
             else:
                 cold.append(sym)
-        groups = []
         if warm:
             groups.append((min(warm.values()), list(warm)))
         if cold:
             groups.append((start, cold))
+    if changed:
+        groups.append((min(min(start, spans[sym][0]) for sym in changed), changed))
     written: dict[str, int] = dict.fromkeys(wanted, 0)
     step = max(1, int(provider.max_symbols_per_request))
     for group_start, group in groups:
@@ -251,7 +290,7 @@ def _commit_batch(cache: BarCache, timeframe: str, requested: list[str],
             detail = f"symbols {omitted!r}"
         raise ValueError(f"provider omitted requested {detail}")
     for member in result.members:
-        frame = frame_from_rows(list(member.rows))
+        frame = frame_from_rows(list(member.rows), feed=result.feed)
         if not frame.empty:
             written[member.symbol] = cache.upsert(
                 member.symbol, timeframe, frame)

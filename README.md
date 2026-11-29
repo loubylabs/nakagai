@@ -371,6 +371,30 @@ The hosted product at nakag.ai is built on top of this core.
 
 ## Release notes
 
+### 0.22.0 (2026-11-29)
+
+- Daily bars come from Alpaca's consolidated SIP feed; intraday bars stay on
+  IEX. `nakagai.data.alpaca.FEEDS` is the one table, and a daily request's end
+  is clamped 16 minutes back (`SIP_DELAY`), the free plan's SIP delay; a window
+  that ends inside the delay makes no request and returns no bars.
+- Every fetched frame records its feed (`frame.attrs["feed"]`):
+  `frame_from_rows` takes a required `feed=` keyword and `AlpacaBarBatchResult`
+  a required `feed` field.
+- Every cached bar file records its feed, and `BarCache.feed()` reads it from
+  the parquet metadata without loading rows. A file written before this release
+  reads as `iex` (`LEGACY_FEED`). `DataProvider.feed(timeframe)` names the feed
+  a provider serves (`None` by default). When it differs from a cached file's,
+  the `nakagai.data.sync` writers fetch the file whole, from its own first bar,
+  in one request, and only that frame replaces it; a request that fails or
+  returns nothing leaves the old file untouched. `BarCache.upsert` replaces on
+  a feed change only with a frame reaching back to the file's first bar; a
+  shorter one writes nothing and lists the pair in `cache.rebased` for a whole
+  refill. Derived weekly bars carry their daily file's feed and re-derive whole
+  when it changes.
+- New screen fact `avg_volume_20d`: average daily volume over 20 completed
+  sessions. `session_volume` is now labeled as IEX session volume (one
+  exchange, partial).
+
 ### 0.21.0 (2026-11-24)
 
 - New series term `ago`: its `of` series `n` bars back (`n` in [1, 500],

@@ -190,6 +190,42 @@ def test_derive_incremental_re_derives_whole_after_its_source_split(tmp_path):
     assert cache.rebased == set()
 
 
+def test_a_weekly_file_marked_iex_over_a_sip_daily_file_is_rederived_whole(tmp_path):
+    """The daily file was refilled from another feed (here earlier in the same
+    process, so the cache object is the one that saw it). The weeks are rebuilt
+    from the whole new daily file, never mixed with weeks built on the old feed."""
+    days = _weekdays("2026-06-01", "2026-06-26")
+    cache = BarCache(tmp_path)
+    iex = _daily(days)
+    iex.attrs["feed"] = "iex"
+    cache.upsert("SPY", "1d", iex)
+    derive_incremental(cache, "SPY", "1w")
+    assert cache.feed("SPY", "1w") == "iex"
+    assert len(cache.load("SPY", "1w")) == 4
+
+    sip = _daily(days, start=100.2)          # same history, opens within the band
+    sip.attrs["feed"] = "sip"
+    cache.upsert("SPY", "1d", sip)
+    cache.rebased.clear()                    # the daily writer refilled and discarded
+
+    derive_incremental(cache, "SPY", "1w")
+    weekly = cache.load("SPY", "1w")
+    pd.testing.assert_frame_equal(weekly,
+                                  resample_bars(cache.load("SPY", "1d"), "1w"),
+                                  check_freq=False)
+    assert len(weekly) == 4
+    assert cache.feed("SPY", "1w") == "sip"
+    assert cache.rebased == set()
+
+
+def test_a_derived_file_takes_its_sources_marker(tmp_path):
+    cache = BarCache(tmp_path)
+    cache.upsert("SPY", "1d", _daily(_weekdays("2026-06-01", "2026-06-12")))
+    derive_incremental(cache, "SPY", "1w")
+    assert cache.load("SPY", "1w").attrs == {"feed": "iex"}, \
+        "an unmarked source is legacy iex, and its weeks say so"
+
+
 def test_a_week_relabeled_by_a_late_first_session_keeps_one_row(tmp_path):
     """A week first derived without its Monday is labeled Tuesday. When the
     Monday bar arrives and a full derive relabels the week, the cache must

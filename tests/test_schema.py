@@ -28,6 +28,12 @@ def test_validate_passes_and_sorts(make_bars):
     assert out.index.name == "ts"
 
 
+def test_validate_bars_keeps_attrs(make_bars):
+    df = make_bars(5)
+    df.attrs["feed"] = "sip"
+    assert validate_bars(df).attrs == {"feed": "sip"}
+
+
 def test_validate_rejects_naive_index(make_bars):
     df = make_bars(3)
     df.index = df.index.tz_localize(None)
